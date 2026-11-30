@@ -459,9 +459,9 @@ void stagesAndNames()
     auto ast = buildAST(ssa);
     auto text = printAST(ast);
     check(text.find("local n1 = 1") != std::string::npos, "captured numeric binding should use n1");
-    check(text.find("local function v1(") < text.find("local function v2("), "nested function declaration order");
-    check(text.find("local function v2(") < text.find("local function v3("), "function numbering must follow printed order");
-    check(text.find("local function v1(p1)") != std::string::npos, "captured parameter should retain its parameter name");
+    check(text.find("const function v1(") < text.find("const function v2("), "nested function declaration order");
+    check(text.find("const function v2(") < text.find("const function v3("), "function numbering must follow printed order");
+    check(text.find("const function v1(p1)") != std::string::npos, "captured parameter should retain its parameter name");
 
     auto diamond = buildSSA(buildCFG(lift(Luau::compile("local x if input then x=1 else x=2 end return x", options))));
     bool phi = false;
@@ -474,7 +474,7 @@ void stagesAndNames()
             local function inner(q) return q end return p,inner end
         local c=input print(c,c) return outer)", options));
     size_t previous = 0;
-    for (const char* declaration : {"local _input = input", "local function v1(p1)", "local _input = input", "local function v2(p2)", "local _input2 = input"})
+    for (const char* declaration : {"const _input = input", "const function v1(p1)", "const _input = input", "const function v2(p2)", "const _input2 = input"})
     {
         auto position = ordered.find(declaration, previous);
         check(position != std::string::npos && position >= previous, "variables must be numbered by printed declaration order");
@@ -526,7 +526,7 @@ void singleUseCallAndStoreValues()
             })
             {
                 auto output = decompile(Luau::compile(source, options));
-                check(output.find("local ") == std::string::npos,
+                check(output.find("local ") == std::string::npos && output.find("const ") == std::string::npos,
                     "single-use call and table operands should inline (opt=" + std::to_string(optimization) + "):\n" + output);
             }
 
@@ -570,7 +570,7 @@ void callbackInlining()
         {
             Luau::CompileOptions options; options.optimizationLevel = optimization; options.debugLevel = debug;
             auto output = decompile(Luau::compile(source, options));
-            check(output.find("local function ") == std::string::npos, "single-use callback declarations should disappear:\n" + output);
+            check(output.find("local function ") == std::string::npos && output.find("const function ") == std::string::npos, "single-use callback declarations should disappear:\n" + output);
             check(output.find("pcall(function(") != std::string::npos, "pcall callback should be embedded");
             check(output.find("task.spawn(function()") != std::string::npos, "spawn callback should be embedded");
             const char* task = "task={spawn=function(callback,...) return callback(...) end} ";
@@ -580,17 +580,17 @@ void callbackInlining()
     Luau::CompileOptions options; options.optimizationLevel = 0; options.debugLevel = 2;
     auto shared = decompile(Luau::compile(R"(local function callback() return 1 end
         pcall(callback) task.spawn(callback))", options));
-    check(shared.find("local function callback(") != std::string::npos && shared.find("pcall(callback)") != std::string::npos &&
+    check(shared.find("const function callback(") != std::string::npos && shared.find("pcall(callback)") != std::string::npos &&
         shared.find("task.spawn(callback)") != std::string::npos, "shared callbacks must retain one binding");
 
     auto recursive = decompile(Luau::compile(R"(local function callback(n)
         if n>0 then return callback(n-1) end return 0 end pcall(callback,3))", options));
-    check(recursive.find("local function callback(") != std::string::npos && recursive.find("pcall(callback, 3)") != std::string::npos,
+    check(recursive.find("const function callback(") != std::string::npos && recursive.find("pcall(callback, 3)") != std::string::npos,
         "recursive callbacks must retain their self binding");
 
     auto loop = decompile(Luau::compile(R"(local n=0 local function callback() return n end
         while pcall(callback) do n+=1 if n>2 then break end end)", options));
-    check(loop.find("local function callback(") != std::string::npos, "loop conditions must reuse the original callback");
+    check(loop.find("const function callback(") != std::string::npos, "loop conditions must reuse the original callback");
 }
 
 void inliningAndDebugNames()
@@ -601,22 +601,22 @@ void inliningAndDebugNames()
         local amount=math.abs(-2) t.amount=amount
         local call=print local function callback() return 1 end call(callback)
         return t end return fill)", options));
-    check(output.find("local v") == std::string::npos, "single-use operands should not leave temporary declarations:\n" + output);
+    check(output.find("local v") == std::string::npos && output.find("const v") == std::string::npos, "single-use operands should not leave temporary declarations:\n" + output);
     check(output.find("p1[p2.key] = p2.value") != std::string::npos, "table keys and values should be substituted");
     check(output.find("p1.amount = math.abs(-2)") != std::string::npos, "table stores should accept inline calls");
     check(output.find("print(function()") != std::string::npos, "callee and its single-use callback should inline");
-    check(output.find("local function fill(") != std::string::npos, "function should retain its debugname");
+    check(output.find("const function fill(") != std::string::npos, "function should retain its debugname");
 
     auto branch = decompile(Luau::compile(R"(local function choose(value,condition)
         local alias=value if condition then return alias end return 0 end return choose)", options));
-    check(branch.find("local alias") == std::string::npos, "immutable single-use aliases should inline into branches");
+    check(branch.find("local alias") == std::string::npos && branch.find("const alias") == std::string::npos, "immutable single-use aliases should inline into branches");
 
     auto shared = decompile(Luau::compile(R"(local value=input return value,value)", options));
-    check(shared.find("local value = input") != std::string::npos, "multiple reads must retain a shared binding");
+    check(shared.find("const value = input") != std::string::npos, "multiple reads must retain a shared binding");
 
     auto recursive = decompile(Luau::compile(R"(local function factorial(n)
         if n<=1 then return 1 end return n*factorial(n-1) end return factorial(6))", options));
-    check(recursive.find("local function factorial(") != std::string::npos && recursive.find("factorial(p1 - 1)") != std::string::npos,
+    check(recursive.find("const function factorial(") != std::string::npos && recursive.find("factorial(p1 - 1)") != std::string::npos,
         "recursive calls must use the debugname");
 
     const char* collisionSource = R"(local function first(n) return math.abs(n) end
@@ -624,7 +624,7 @@ void inliningAndDebugNames()
     auto ir = lift(Luau::compile(collisionSource, options));
     for (auto& fn : ir.functions) if (fn.id) fn.debugname = "math";
     auto collision = printAST(buildAST(buildSSA(buildCFG(std::move(ir)))));
-    check(collision.find("local function _math(") != std::string::npos && collision.find("local function _math2(") != std::string::npos,
+    check(collision.find("const function _math(") != std::string::npos && collision.find("const function _math2(") != std::string::npos,
         "debugnames must avoid global and local name collisions");
     check(evaluate(collision) == evaluate(collisionSource), "name collisions must not change global lookup or captured calls");
 
@@ -633,7 +633,7 @@ void inliningAndDebugNames()
         auto invalidIR = lift(Luau::compile("local function named(n) return n+1 end return named(2)", options));
         invalidIR.functions.at(1).debugname = invalid;
         auto fallback = printAST(buildAST(buildSSA(buildCFG(std::move(invalidIR)))));
-        check(fallback.find("local function v1(") != std::string::npos, "invalid debugnames need a valid generated name");
+        check(fallback.find("const function v1(") != std::string::npos, "invalid debugnames need a valid generated name");
         check(evaluate(fallback) == evaluate("return 3"), "invalid debugname fallback must compile and execute");
     }
 }
@@ -665,7 +665,7 @@ void modernSyntax()
     auto native = decompiled("--!native\n@native local function f(x) return x end local g = @native function() end return f, g");
     size_t attributes = 0;
     for (size_t at = native.find("@native "); at != npos; at = native.find("@native ", at + 1)) ++attributes;
-    check(native.rfind("--!native\n", 0) == 0 && native.find("@native local function") != npos && attributes == 2,
+    check(native.rfind("--!native\n", 0) == 0 && native.find("@native const function") != npos && attributes == 2,
         "native attributes and hot comments should be recovered:\n" + native);
     check(decompiled("local function f() end return f").find("native") == npos, "functions are not native by default");
 }
@@ -702,7 +702,7 @@ void largeInputs()
 
             output = decompile(Luau::compile(list, options));
             check(evaluate(output) == evaluate(list), "large constructor results differ" + context);
-            check(output.find("local v") == std::string::npos, "constructor values should inline" + context);
+            check(output.find("local v") == std::string::npos && output.find("const v") == std::string::npos, "constructor values should inline" + context);
         }
 }
 

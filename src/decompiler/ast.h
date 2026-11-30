@@ -33,11 +33,12 @@ struct ASTExpression
     std::shared_ptr<ASTFunction> function;
     bool multret = false;
     bool argumentsBeforeCallee = false; // CALL: retain the fast-call evaluation order.
+    bool tableCall = false; // CALL preceded by FINCONSTRUCT (callee { ... }).
 };
 
 struct ASTStatement
 {
-    enum class Kind { ASSIGN, LOCAL, EXPRESSION, IF, WHILE, REPEAT, NUMERIC_FOR, GENERIC_FOR, RETURN, BREAK, CONTINUE, SETLIST };
+    enum class Kind { ASSIGN, LOCAL, CLASS, EXPRESSION, IF, WHILE, REPEAT, NUMERIC_FOR, GENERIC_FOR, RETURN, BREAK, CONTINUE, SETLIST };
     explicit ASTStatement(Kind kind) : kind(kind) {}
     Kind kind;
     std::vector<ASTExpr> lhs;
@@ -46,6 +47,14 @@ struct ASTStatement
     std::vector<ASTSymbolId> names;
     std::vector<ASTStatement> body;
     std::vector<ASTStatement> alternative;
+    struct Class
+    {
+        IRClassShape shape;
+        ASTSymbolId owner;
+        std::vector<std::string> methodNames; // In the same order as the closures in rhs.
+        bool declaration = false;
+    };
+    std::shared_ptr<Class> classInfo;
     int64_t firstIndex = 1; // SETLIST: table index of the first value.
 };
 using ASTBlock = std::vector<ASTStatement>;

@@ -15,6 +15,7 @@ enum class IROp
     CONCAT, NOT, MINUS, LENGTH,
     GETGLOBAL, SETGLOBAL, GETUPVAL, SETUPVAL, CLOSEUPVALS, GETIMPORT,
     GETTABLE, SETTABLE, NEWTABLE, DUPTABLE, SETLIST,
+    NEWCLASS, CLASSMEMBER, GETPRIVATE, SETPRIVATE, NAMECALLPRIVATE,
     CLOSURE, DUPCLOSURE, NAMECALL, CALL, VARARGS,
     JUMP, BRANCH, RETURN,
     FORNPREP, FORNLOOP, FORGPREP, FORGLOOP,
@@ -45,11 +46,20 @@ struct IRConstantNumber { double value; };
 struct IRConstantString { std::string value; };
 struct IRConstantVector { std::vector<double> value; };
 
+struct IRClassShape
+{
+    std::string name;
+    std::vector<std::string> publicFields;
+    uint32_t privateFields;
+    bool open;
+};
+struct IRPrivateMember { uint8_t offset; bool method; };
+
 using IROperand = std::variant<
     IRRegister, IRRegisterRange, IRUpvalue, IRBlockRef, IRFunctionRef,
     IRTableRef, IRImmediate, IRCondition, IRCapture,
     IRConstantNil, IRConstantBool, IRConstantNumber,
-    IRConstantString, IRConstantVector>;
+    IRConstantString, IRConstantVector, IRClassShape, IRPrivateMember>;
 
 struct IRInstruction
 {
@@ -57,6 +67,7 @@ struct IRInstruction
     uint32_t pc;
     std::vector<IROperand> operands;
     bool argumentsBeforeCallee = false; // CALL from a FASTCALL fallback sequence.
+    bool tableCall = false; // CALL preceded by FINCONSTRUCT (callee { ... }).
 };
 
 struct IRBlock

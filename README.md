@@ -70,6 +70,8 @@ Load and arithmetic variants share IR operations; constants retain their Luau ty
 | `GETTABLE` / `SETTABLE` | destination, table, key / table, key, value |
 | `NEWTABLE`, `DUPTABLE`, `SETLIST` | destination, hash capacity, array capacity / destination, template / table, first index, values |
 | `CLOSURE`, `DUPCLOSURE` | destination, function, captures in upvalue order |
+| `NEWCLASS`, `CLASSMEMBER` | destination, class shape, optional superclass / class, member name or private slot, closure |
+| `GETPRIVATE`, `SETPRIVATE`, `NAMECALLPRIVATE` | field load, store, or method lookup with a private slot and declaring-class upvalue |
 | `NAMECALL` | destination, receiver, method name; also copies receiver to destination + 1 |
 | `CALL` | result range, function register, argument range |
 | `VARARGS`, `RETURN` | result/return range |
@@ -86,8 +88,7 @@ records the `@native` attribute and `IRContext::nativeModule` the `--!native` ho
 
 Fast-call hints use their ordinary fallback instructions; their `CALL` retains
 `argumentsBeforeCallee` so expression reconstruction preserves the fallback lookup order.
-Coverage counters, NOPs, and vararg stack setup are omitted. Runtime-only instructions, experimental
-class bytecode, and invalid instruction boundaries raise `std::runtime_error`. Input must be compiler-produced bytecode: the Luau loader is
+Coverage counters, NOPs, and vararg stack setup are omitted. Runtime-only instructions and invalid instruction boundaries raise `std::runtime_error`. Input must be compiler-produced bytecode: the Luau loader is
 not a validator for arbitrary binary data.
 
 ## Decompiler
@@ -103,7 +104,10 @@ loading and reconstruction failures throw `std::runtime_error`.
 
 The CLI requires an input file or `-` for standard input. By default it reads compiled
 Luau bytecode and writes decompiled source to standard output. Use `--source` to compile
-Luau source before decompiling, or `--ir` to print the lifted IR instead.
+Luau source before decompiling, or `--ir` to print the lifted IR instead. Source input also accepts
+the bundled compiler’s experimental class declarations, value exports, and `if local` / `while local`
+bindings (including their `const` forms). Conditional bindings and exports can decompile to
+equivalent control flow and module return values.
 
 ```bash
 ./build/uranium --help
@@ -139,8 +143,11 @@ Output uses current Luau syntax where the bytecode determines it:
   global, or a local table indexed by a constant or a local (so evaluating it once is unobservable).
 - `if … then … else` expressions, `//`, `continue`, and generalized iteration (`for k, v in t`).
 - `@native` on functions and the `--!native` hot comment.
-
-Experimental class syntax is not supported (its bytecode is rejected); Luau removed the integer type.
+- `const` and `const function` for initialized bindings with a single write across the chunk,
+  including writes inside closures. Updating a table field keeps its binding eligible for `const`.
+- Experimental class bytecode (Luau 0.748, version 100) reconstructs class declarations,
+  public and private members, constructors, and `open class` / `extends`. Private slots receive
+  consistent generated names. Running this output requires a Luau runtime with classes enabled.
 
 Bindings use [Lua Expert v2](https://blog.lua.expert/posts/v2/)-style value-based names.
 String-key accesses use the property name (`hello` for both `t.hello` and `t["hello"]`).
@@ -180,7 +187,7 @@ For example:
 ```lua
 local n1 = 1
 
-local function add(p1)
+const function add(p1)
     n1 += p1
     return n1
 end

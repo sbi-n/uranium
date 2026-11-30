@@ -73,6 +73,13 @@ struct DisjointSet
     void unite(uint32_t a, uint32_t b) { a = root(a); b = root(b); if (a != b) parents[std::max(a, b)] = std::min(a, b); }
 };
 
+// The bytecode stores private member offsets, but erases their names. Include
+// the declaring binding so nested classes can still access outer private slots.
+std::string privateName(ASTSymbolId owner, IRPrivateMember member)
+{
+    return std::string(member.method ? "_method" : "_field") + std::to_string(owner + 1) + "_" + std::to_string(member.offset + 1);
+}
+
 struct Builder;
 struct FunctionBuilder
 {
@@ -124,6 +131,8 @@ struct FunctionBuilder
     ASTExpr operand(const IROperand& op, uint32_t b, uint32_t i);
     std::vector<ASTExpr> range(IRRegisterRange r, uint32_t b, uint32_t i);
     ASTExpr condition(uint32_t b);
+    ASTExpr closure(ASTBlock& out, uint32_t b, uint32_t i, SSAValueId classValue = UINT32_MAX, ASTSymbolId classId = 0);
+    void classStatement(ASTBlock& out, uint32_t b, uint32_t& i);
     void instruction(ASTBlock& out, uint32_t b, uint32_t i);
     void instructions(ASTBlock& out, uint32_t b);
     void region(ASTBlock& out, uint32_t start, uint32_t stop, const Loop* loop = nullptr);
@@ -138,6 +147,7 @@ struct Builder
     ASTContext ast;
     uint32_t nextFunction = 0;
     unsigned depth = 0;
+    unsigned classDepth = 0;
     ASTSymbolId newSymbol(uint32_t owner)
     {
         ASTSymbolId id = uint32_t(ast.symbols.size());
@@ -368,6 +378,74 @@ ASTExpr FunctionBuilder::condition(uint32_t b)
     fail(b, "unknown branch condition");
 }
 
+ASTExpr FunctionBuilder::closure(ASTBlock& out, uint32_t b, uint32_t i, SSAValueId classValue, ASTSymbolId classId)
+{
+    const auto& o = ir.blocks[b].instructions[i].operands;
+    std::vector<ASTSymbolId> captures;
+    for (size_t n = 2; n < o.size(); ++n)
+    {
+        auto capture = std::get<IRCapture>(o[n]);
+        ASTSymbolId captured;
+        if (capture.kind == IRCapture::Kind::UPVALUE) captured = upvalues.at(capture.index);
+        else
+        {
+            auto value = use(b, i, capture.index);
+            captured = binding(value);
+            if (capture.kind == IRCapture::Kind::VALUE)
+            {
+                // A value capture must remain a snapshot even when its source
+                // is also part of a mutable phi/capture group.
+                if (value == classValue) captured = classId;
+                else if (groupDefinitions[groups.root(value)] > 1)
+                {
+                    auto snapshot = builder.newSymbol(function->id);
+                    out.push_back(assign({symbol(snapshot)}, {symbol(captured)})); captured = snapshot;
+                }
+            }
+        }
+        auto& info = builder.ast.symbols[captured];
+        info.captured = true;
+        if (info.kind != ASTSymbol::Kind::FUNCTION) info.kind = ASTSymbol::Kind::UPVALUE;
+        captures.push_back(captured);
+    }
+    auto e = expr(EK::FUNCTION);
+    e->function = builder.build(std::get<IRFunctionRef>(o[1]).ref, std::move(captures));
+    return e;
+}
+
+void FunctionBuilder::classStatement(ASTBlock& out, uint32_t b, uint32_t& i)
+{
+    const auto& code = ir.blocks[b].instructions;
+    const auto& operands = code[i].operands;
+    auto value = definition(b, i, std::get<IRRegister>(operands[0]).index);
+    auto dest = binding(value);
+    auto id = groupDefinitions[groups.root(value)] > 1 ? builder.newSymbol(function->id) : dest;
+    ASTStatement s{SK::CLASS};
+    s.lhs = {symbol(id)};
+    s.classInfo = std::make_shared<ASTStatement::Class>();
+    auto& cls = *s.classInfo;
+    cls.owner = id;
+    cls.shape = std::get<IRClassShape>(operands[1]);
+    builder.ast.symbols[id].debugname = cls.shape.name;
+    if (operands.size() == 3) s.condition = operand(operands[2], b, i);
+    while (i + 2 < code.size() && code[i + 2].op == IROp::CLASSMEMBER)
+    {
+        const auto& member = code[i + 2].operands;
+        if ((code[i + 1].op != IROp::CLOSURE && code[i + 1].op != IROp::DUPCLOSURE) ||
+            use(b, i + 2, std::get<IRRegister>(member[0]).index) != value ||
+            use(b, i + 2, std::get<IRRegister>(member[2]).index) != definition(b, i + 1, std::get<IRRegister>(code[i + 1].operands[0]).index))
+            fail(b, "unexpected class method initializer");
+        if (auto name = std::get_if<IRConstantString>(&member[1])) cls.methodNames.push_back(name->value);
+        else cls.methodNames.push_back(privateName(id, std::get<IRPrivateMember>(member[1])));
+        ++builder.classDepth;
+        s.rhs.push_back(closure(out, b, i + 1, value, id));
+        --builder.classDepth;
+        i += 2;
+    }
+    out.push_back(std::move(s));
+    if (id != dest) out.push_back(assign({symbol(dest)}, {symbol(id)}));
+}
+
 void FunctionBuilder::instruction(ASTBlock& out, uint32_t b, uint32_t i)
 {
     const auto& insn = ir.blocks[b].instructions[i];
@@ -376,7 +454,8 @@ void FunctionBuilder::instruction(ASTBlock& out, uint32_t b, uint32_t i)
     auto dest = [&] { return symbol(binding(definition(b, i, std::get<IRRegister>(o[0]).index))); };
     auto emit = [&](ASTExpr e) { out.push_back(assign({dest()}, {std::move(e)})); };
     auto index = [&](ASTExpr base, const IROperand& key) {
-        if (auto s = std::get_if<IRConstantString>(&key); s && identifier(s->value)) return expr(EK::INDEX, s->value, {base});
+        if (auto s = std::get_if<IRConstantString>(&key); s && identifier(s->value) &&
+            !(builder.classDepth && s->value.starts_with('_') && !s->value.starts_with("__"))) return expr(EK::INDEX, s->value, {base});
         return expr(EK::INDEX, {}, {base, operand(key, b, i)});
     };
     auto results = [&](IRRegisterRange r, ASTExpr e) {
@@ -435,6 +514,10 @@ void FunctionBuilder::instruction(ASTBlock& out, uint32_t b, uint32_t i)
         }
         out.push_back(assign({index(get(0), o[1])}, {value})); break;
     }
+    case IROp::GETPRIVATE:
+        emit(expr(EK::INDEX, privateName(get(3)->symbol, std::get<IRPrivateMember>(o[2])), {get(1)})); break;
+    case IROp::SETPRIVATE:
+        out.push_back(assign({expr(EK::INDEX, privateName(get(2)->symbol, std::get<IRPrivateMember>(o[1])), {get(0)})}, {get(3)})); break;
     case IROp::NEWTABLE: emit(expr(EK::TABLE)); break;
     case IROp::DUPTABLE: emit(get(1)); break;
     case IROp::SETLIST:
@@ -451,53 +534,28 @@ void FunctionBuilder::instruction(ASTBlock& out, uint32_t b, uint32_t i)
         const auto& debugname = builder.ssa.cfg.ir.functions.at(std::get<IRFunctionRef>(o[1]).ref).debugname;
         if (debugname && (info.kind != ASTSymbol::Kind::FUNCTION || !info.debugname)) info.debugname = debugname;
         info.kind = ASTSymbol::Kind::FUNCTION;
-        std::vector<ASTSymbolId> captures;
-        for (size_t n = 2; n < o.size(); ++n)
-        {
-            auto capture = std::get<IRCapture>(o[n]);
-            ASTSymbolId captured;
-            if (capture.kind == IRCapture::Kind::UPVALUE) captured = upvalues.at(capture.index);
-            else
-            {
-                auto value = use(b, i, capture.index);
-                captured = binding(value);
-                if (capture.kind == IRCapture::Kind::VALUE)
-                {
-                    // A value capture must remain a snapshot even when its source
-                    // is also part of a mutable phi/capture group.
-                    if (groupDefinitions[groups.root(value)] > 1)
-                    {
-                        auto snapshot = builder.newSymbol(function->id);
-                        out.push_back(assign({symbol(snapshot)}, {symbol(captured)})); captured = snapshot;
-                    }
-                }
-            }
-            auto& info = builder.ast.symbols[captured];
-            info.captured = true;
-            if (info.kind != ASTSymbol::Kind::FUNCTION) info.kind = ASTSymbol::Kind::UPVALUE;
-            captures.push_back(captured);
-        }
-        auto e = expr(EK::FUNCTION);
-        e->function = builder.build(std::get<IRFunctionRef>(o[1]).ref, std::move(captures));
-        emit(e); break;
+        emit(closure(out, b, i)); break;
     }
-    case IROp::NAMECALL: break; // Reconstructed together with its CALL.
+    case IROp::NAMECALL: case IROp::NAMECALLPRIVATE: break; // Reconstructed together with its CALL.
     case IROp::CALL:
     {
         auto fnValue = use(b, i, std::get<IRRegister>(o[1]).index);
         const auto& origin = ssa.values[fnValue];
         auto args = std::get<IRRegisterRange>(o[2]);
         ASTExpr e;
-        if (origin.kind == SSAValue::Kind::INSTRUCTION && ir.blocks[origin.block].instructions[origin.instruction].op == IROp::NAMECALL)
+        const auto* source = origin.kind == SSAValue::Kind::INSTRUCTION ? &ir.blocks[origin.block].instructions[origin.instruction] : nullptr;
+        if (source && (source->op == IROp::NAMECALL || source->op == IROp::NAMECALLPRIVATE))
         {
-            const auto& method = ir.blocks[origin.block].instructions[origin.instruction];
+            const auto& method = *source;
             auto receiver = operand(method.operands[1], origin.block, origin.instruction);
-            const auto& name = std::get<IRConstantString>(method.operands[2]).value;
+            const auto name = method.op == IROp::NAMECALL ? std::get<IRConstantString>(method.operands[2]).value :
+                privateName(upvalues.at(std::get<IRUpvalue>(method.operands[3]).index), std::get<IRPrivateMember>(method.operands[2]));
             if (!identifier(name)) fail(b, "NAMECALL method is not an identifier");
             e = expr(EK::METHOD_CALL, name, {receiver});
             ++args.start; if (args.count >= 0) --args.count;
         }
         else e = expr(EK::CALL, {}, {get(1)});
+        e->tableCall = insn.tableCall;
         e->argumentsBeforeCallee = insn.argumentsBeforeCallee;
         if (e->argumentsBeforeCallee && origin.kind == SSAValue::Kind::INSTRUCTION && origin.block == b && origin.instruction + 1 == i &&
             !out.empty() && out.back().kind == SK::ASSIGN && out.back().lhs.size() == 1 && out.back().rhs.size() == 1 &&
@@ -523,7 +581,9 @@ void FunctionBuilder::instruction(ASTBlock& out, uint32_t b, uint32_t i)
 
 void FunctionBuilder::instructions(ASTBlock& out, uint32_t b)
 {
-    for (uint32_t i = 0; i + 1 < ir.blocks[b].instructions.size(); ++i) instruction(out, b, i);
+    for (uint32_t i = 0; i + 1 < ir.blocks[b].instructions.size(); ++i)
+        if (ir.blocks[b].instructions[i].op == IROp::NEWCLASS) classStatement(out, b, i);
+        else instruction(out, b, i);
 }
 
 void FunctionBuilder::region(ASTBlock& out, uint32_t start, uint32_t stop, const Loop* active)
@@ -1011,7 +1071,7 @@ struct DirectUses
     }
 };
 struct Usage { std::vector<unsigned> reads, writes; };
-Usage usage(ASTContext& ast)
+Usage usage(const ASTContext& ast)
 {
     Usage result{std::vector<unsigned>(ast.symbols.size()), std::vector<unsigned>(ast.symbols.size())};
     std::function<void(const ASTExpr&)> read;
@@ -1027,7 +1087,7 @@ Usage usage(ASTContext& ast)
         for (const auto& s : body)
         {
             for (const auto& e : s.lhs)
-                if (e->kind == EK::SYMBOL) ++result.writes[e->symbol]; else read(e);
+                if (e->kind == EK::SYMBOL && s.kind != SK::SETLIST) ++result.writes[e->symbol]; else read(e);
             for (auto id : s.names) ++result.writes[id];
             for (const auto& e : s.rhs) read(e);
             read(s.condition); block(s.body); block(s.alternative);
@@ -1147,6 +1207,7 @@ bool functionValueUse(const ASTStatement& s, ASTSymbolId id)
 }
 bool inlineUse(ASTStatement& s, ASTSymbolId id, const ASTExpr& value, const ASTContext& ast, const Usage& uses, DirectUses* cache = nullptr)
 {
+    if (s.kind == SK::CLASS && value->kind != EK::SYMBOL && value->kind != EK::GLOBAL) return false;
     if (cache)
     {
         auto& index = cache->of(s);
@@ -1323,7 +1384,7 @@ bool equalExpr(const ASTExpr& a, const ASTExpr& b)
 {
     if (!a || !b) return a == b;
     if (a->kind != b->kind || a->text != b->text || a->symbol != b->symbol || a->children.size() != b->children.size() ||
-        a->multret != b->multret || a->argumentsBeforeCallee != b->argumentsBeforeCallee ||
+        a->multret != b->multret || a->tableCall != b->tableCall || a->argumentsBeforeCallee != b->argumentsBeforeCallee ||
         a->function || b->function || !a->fields.empty() || !b->fields.empty()) return false;
     for (size_t i = 0; i < a->children.size(); ++i) if (!equalExpr(a->children[i], b->children[i])) return false;
     return true;
@@ -1421,6 +1482,17 @@ bool optimizeBlock(ASTBlock& block, ASTContext& ast, const Usage& uses)
     for (size_t i = block.size(); i-- > 0;)
     {
         auto& s = block[i];
+        if (s.kind == SK::CLASS && s.lhs[0]->kind == EK::SYMBOL && i + 1 < block.size())
+        {
+            const auto& store = block[i + 1];
+            if (store.kind == SK::ASSIGN && store.lhs.size() == 1 && store.lhs[0]->kind == EK::GLOBAL &&
+                store.lhs[0]->text == s.classInfo->shape.name && store.rhs.size() == 1 &&
+                equalExpr(store.rhs[0], s.lhs[0]) && uses.reads[s.lhs[0]->symbol] == 1)
+            {
+                s.lhs = store.lhs;
+                removed[i + 1] = true; changed = true;
+            }
+        }
         if (s.kind != SK::ASSIGN || s.lhs.size() != 1 || s.lhs[0]->kind != EK::SYMBOL || s.rhs.size() != 1) continue;
         auto id = s.lhs[0]->symbol;
         if (s.rhs[0]->kind == EK::SYMBOL && s.rhs[0]->symbol == id)
@@ -1572,6 +1644,12 @@ void declareFunction(ASTFunction& fn, ASTContext& ast)
             auto found = declarations.find({scope, index});
             if (found == declarations.end()) continue;
             const auto& ids = found->second;
+            if (index < block.size() && block[index].kind == SK::CLASS && ids.size() == 1 &&
+                block[index].lhs[0]->kind == EK::SYMBOL && block[index].lhs[0]->symbol == ids[0])
+            {
+                block[index].classInfo->declaration = true;
+                continue;
+            }
             bool local = index < block.size() && block[index].kind == SK::ASSIGN && block[index].lhs.size() == ids.size();
             if (local)
                 for (auto& lhs : block[index].lhs)
@@ -1672,13 +1750,15 @@ std::string interpolationText(std::string_view value)
 struct Printer
 {
     const ASTContext& ast;
-    explicit Printer(const ASTContext& ast) : ast(ast)
+    explicit Printer(const ASTContext& ast) : ast(ast), writes(usage(ast).writes)
     {
         reserveNames(ast.entry->body);
         for (ASTSymbolId id = 0; id < ast.symbols.size(); ++id)
-            if (auto preferred = preferredName(id); !preferred.empty()) preferredNames.insert(safeName(std::move(preferred)));
+            if (auto preferred = preferredName(id); !preferred.empty()) preferredNames.insert(safeName(std::move(preferred), id));
     }
     std::ostringstream out;
+    std::vector<unsigned> writes;
+    std::map<std::string, ASTSymbolId> classNames; // UINT32_MAX for names shared by several classes.
     std::map<ASTSymbolId, std::string> names;
     struct Value { ASTExpr expression; size_t index, count; };
     std::map<ASTSymbolId, Value> values;
@@ -1689,7 +1769,7 @@ struct Printer
     // undoing their own declarations (`scopeLog`) rather than copying it.
     std::unordered_set<std::string> usedNames;
     std::vector<std::string> scopeLog;
-    bool taken(const std::string& text) const { return usedNames.count(text) || globalNames.count(text); }
+    bool taken(const std::string& text) const { return usedNames.count(text) || globalNames.count(text) || classNames.count(text); }
     size_t openScope() const { return scopeLog.size(); }
     void closeScope(size_t mark)
     {
@@ -1740,9 +1820,10 @@ struct Printer
             return value.index ? "result" : "ok";
         return valueName(e);
     }
-    std::string safeName(std::string text)
+    std::string safeName(std::string text, ASTSymbolId id)
     {
-        while (globalNames.count(text)) text.insert(text.begin(), '_');
+        while (globalNames.count(text) || (classNames.count(text) &&
+            classNames.at(text) != id)) text.insert(text.begin(), '_');
         return text;
     }
     void reserveNames(const ASTExpr& e)
@@ -1757,6 +1838,11 @@ struct Printer
     {
         for (const auto& s : body)
         {
+            if (s.kind == SK::CLASS)
+            {
+                auto [it, unique] = classNames.emplace(s.classInfo->shape.name, s.classInfo->owner);
+                if (!unique) it->second = UINT32_MAX;
+            }
             if (s.kind == SK::NUMERIC_FOR) numericIndices.insert(s.names[0]);
             if ((s.kind == SK::LOCAL || s.kind == SK::ASSIGN) && !s.rhs.empty())
                 for (size_t i = 0; i < s.lhs.size(); ++i)
@@ -1781,10 +1867,10 @@ struct Printer
         std::string text = preferredName(id);
         if (!text.empty())
         {
-            std::string base = safeName(std::move(text));
+            std::string base = safeName(std::move(text), id);
             text = base;
             std::string separator = base.back() >= '0' && base.back() <= '9' ? "_" : "";
-            for (unsigned suffix = 2; taken(text) || (text != base && preferredNames.count(text)); ++suffix)
+            for (unsigned suffix = 2; usedNames.count(text) || globalNames.count(text) || (text != base && (preferredNames.count(text) || classNames.count(text))); ++suffix)
                 text = base + separator + std::to_string(suffix);
         }
         else if (numericIndices.count(id))
@@ -1967,7 +2053,9 @@ struct Printer
     {
         prefix(e.children[0], depth);
         if (e.kind == EK::METHOD_CALL) out << ':' << e.text;
-        out << '('; list(e.children, depth, true, 1); out << ')';
+        if (e.tableCall && e.children.size() == 2 && e.children[1]->kind == EK::TABLE)
+        { out << ' '; expression(e.children[1], depth); }
+        else { out << '('; list(e.children, depth, true, 1); out << ')'; }
     }
     void interpolated(const ASTExpression& e, const std::vector<std::string>& pieces, unsigned depth)
     {
@@ -2001,6 +2089,47 @@ struct Printer
         if (!s.alternative.empty()) { indent(depth); out << "else\n"; block(s.alternative, depth + 1); closeScope(scope); }
         indent(depth); out << "end\n";
     }
+    void classStatement(const ASTStatement& s, unsigned depth)
+    {
+        const auto& cls = *s.classInfo;
+        const auto& shape = cls.shape;
+        const auto& lhs = s.lhs[0];
+        bool local = lhs->kind == EK::SYMBOL;
+        bool alias = local && name(lhs->symbol, cls.declaration) != shape.name;
+        if (alias)
+        {
+            if (cls.declaration) { out << "local " << name(lhs->symbol) << '\n'; indent(depth); }
+            out << "do\n";
+            indent(++depth);
+            out << "const ";
+        }
+        else if (cls.declaration) out << (writes[lhs->symbol] == 1 ? "const " : "local ");
+        if (shape.open) out << "open ";
+        out << "class " << shape.name;
+        if (s.condition) { out << " extends "; expression(s.condition, depth); }
+        out << '\n';
+        for (const auto& field : shape.publicFields) { indent(depth + 1); out << "public " << field << '\n'; }
+        for (uint32_t i = 0; i < shape.privateFields; ++i)
+        {
+            indent(depth + 1);
+            out << "private " << privateName(cls.owner, {uint8_t(i), false}) << '\n';
+        }
+        for (size_t i = 0; i < cls.methodNames.size(); ++i)
+        {
+            const auto& method = cls.methodNames[i];
+            indent(depth + 1);
+            if (method.starts_with('_') && !method.starts_with("__")) out << "private ";
+            out << "function " << method;
+            functionBody(*s.rhs[i]->function, depth + 1);
+            out << '\n';
+        }
+        indent(depth); out << "end\n";
+        if (alias)
+        {
+            indent(depth); out << name(lhs->symbol) << " = " << shape.name << '\n';
+            indent(depth - 1); out << "end\n";
+        }
+    }
     void block(const ASTBlock& body, unsigned depth)
     {
         bool first = true, previousFunction = false;
@@ -2015,17 +2144,20 @@ struct Printer
             indent(depth);
             switch (s.kind)
             {
+            case SK::CLASS: classStatement(s, depth); break;
             case SK::LOCAL: case SK::ASSIGN:
             {
+                const bool constant = s.kind == SK::LOCAL && !s.rhs.empty() &&
+                    std::all_of(s.lhs.begin(), s.lhs.end(), [&](const ASTExpr& lhs) { return writes[lhs->symbol] == 1; });
                 if (s.kind == SK::LOCAL)
                     for (auto& lhs : s.lhs) name(lhs->symbol, true);
                 if (s.kind == SK::LOCAL && s.lhs.size() == 1 && s.rhs.size() == 1 && s.rhs[0]->kind == EK::FUNCTION)
                 {
                     if (s.rhs[0]->function->native) out << "@native ";
-                    out << "local function " << name(s.lhs[0]->symbol);
+                    out << (constant ? "const function " : "local function ") << name(s.lhs[0]->symbol);
                     functionBody(*s.rhs[0]->function, depth); out << '\n'; break;
                 }
-                if (s.kind == SK::LOCAL) out << "local ";
+                if (s.kind == SK::LOCAL) out << (constant ? "const " : "local ");
                 else if (separate && !s.lhs.empty() && startsWithParen(s.lhs[0])) out << ';';
                 if (auto op = compoundOperator(s))
                 {

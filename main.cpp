@@ -13,6 +13,25 @@
 #include "src/decompiler/decompiler.h"
 #include "src/decompiler/ir.h"
 
+LUAU_FASTFLAG(DebugLuauUserDefinedClasses)
+LUAU_FASTFLAG(LuauExperimentalIfLocalSyntax)
+LUAU_FASTFLAG(LuauExperimentalWhileLocalSyntax)
+LUAU_FASTFLAG(LuauExportValueSyntax)
+
+static std::string compileSource(const std::string& input)
+{
+    auto bytecode = Luau::compile(input);
+    if (!bytecode.empty() && bytecode.front() != 0) return bytecode;
+
+    // Retry with the bundled preview grammar. Existing code can still use
+    // contextual keywords as ordinary names under the default grammar.
+    FFlag::DebugLuauUserDefinedClasses.value = true;
+    FFlag::LuauExperimentalIfLocalSyntax.value = true;
+    FFlag::LuauExperimentalWhileLocalSyntax.value = true;
+    FFlag::LuauExportValueSyntax.value = true;
+    return Luau::compile(input);
+}
+
 int main(int argc, char** argv)
 {
     try
@@ -52,7 +71,7 @@ int main(int argc, char** argv)
             input.assign(std::istreambuf_iterator<char>(file), {});
             if (file.bad()) throw std::runtime_error("could not read " + path);
         }
-        std::string bytecode = sourceInput ? Luau::compile(input) : std::move(input);
+        std::string bytecode = sourceInput ? compileSource(input) : std::move(input);
         std::cout << (irOutput ? dump(lift(bytecode)) : decompile(bytecode));
     }
     catch (const std::exception &error)

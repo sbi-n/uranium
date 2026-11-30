@@ -28,7 +28,7 @@ Effects effects(const IRInstruction& insn, uint16_t stack)
     case IROp::CALL:
         operand(o[1]); operand(o[2]); range(std::get<IRRegisterRange>(o[0]), true); break;
     case IROp::VARARGS: range(std::get<IRRegisterRange>(o[0]), true); break;
-    case IROp::NAMECALL:
+    case IROp::NAMECALL: case IROp::NAMECALLPRIVATE:
         operand(o[1]);
         write(std::get<IRRegister>(o[0]).index); write(std::get<IRRegister>(o[0]).index + 1); break;
     case IROp::FORNPREP: case IROp::FORNLOOP: case IROp::FORGPREP: case IROp::FORGLOOP:
@@ -43,6 +43,7 @@ Effects effects(const IRInstruction& insn, uint16_t stack)
         }
         break;
     }
+    case IROp::CLASSMEMBER: case IROp::SETPRIVATE:
     case IROp::SETGLOBAL: case IROp::SETUPVAL: case IROp::SETTABLE: case IROp::SETLIST:
     case IROp::BRANCH: case IROp::RETURN:
         for (const auto& op : o) operand(op);

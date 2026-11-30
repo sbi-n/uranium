@@ -32,6 +32,7 @@ const char* opName(IROp op)
         "MOVE", "ADD", "SUB", "MUL", "DIV", "IDIV", "MOD", "POW", "AND", "OR",
         "CONCAT", "NOT", "MINUS", "LENGTH", "GETGLOBAL", "SETGLOBAL", "GETUPVAL", "SETUPVAL",
         "CLOSEUPVALS", "GETIMPORT", "GETTABLE", "SETTABLE", "NEWTABLE", "DUPTABLE", "SETLIST",
+        "NEWCLASS", "CLASSMEMBER", "GETPRIVATE", "SETPRIVATE", "NAMECALLPRIVATE",
         "CLOSURE", "DUPCLOSURE", "NAMECALL", "CALL", "VARARGS", "JUMP", "BRANCH", "RETURN",
         "FORNPREP", "FORNLOOP", "FORGPREP", "FORGLOOP",
     };
@@ -68,6 +69,14 @@ std::string operandText(const IROperand& operand)
             static constexpr const char* names[] = {"value r", "ref r", "upvalue u"};
             out << names[size_t(value.kind)] << unsigned(value.index);
         }
+        else if constexpr (std::is_same_v<T, IRClassShape>)
+        {
+            out << (value.open ? "open class " : "class ") << value.name << " {";
+            for (const auto& field : value.publicFields) out << ' ' << field;
+            out << " } private=" << value.privateFields;
+        }
+        else if constexpr (std::is_same_v<T, IRPrivateMember>)
+            out << (value.method ? "private_method " : "private_field ") << unsigned(value.offset);
         else if constexpr (std::is_same_v<T, IRConstantNil>) out << "nil";
         else if constexpr (std::is_same_v<T, IRConstantBool>) out << (value.value ? "true" : "false");
         else if constexpr (std::is_same_v<T, IRConstantNumber>) out << value.value;
@@ -301,7 +310,7 @@ struct FunctionLifter
             return {blockIds[pc]};
         };
 
-        std::vector<bool> fastcalls(size);
+        std::vector<bool> fastcalls(size), tableCalls(size);
         size_t blockIndex = 0;
         for (const auto& insn : code)
         {
@@ -391,8 +400,12 @@ struct FunctionLifter
                 emit(IROp::NAMECALL, {reg(a), reg(b), k(op == LOP_NAMECALLUDATA ? aux & 0xffff : aux)});
                 break;
             case LOP_CALL: case LOP_CALLFB:
-                emit(IROp::CALL, {range(a, int(c) - 1), reg(a), range(a + 1, int(b) - 1)}).argumentsBeforeCallee = fastcalls[pc];
+            {
+                auto& call = emit(IROp::CALL, {range(a, int(c) - 1), reg(a), range(a + 1, int(b) - 1)});
+                call.argumentsBeforeCallee = fastcalls[pc];
+                call.tableCall = tableCalls[pc];
                 break;
+            }
             case LOP_GETVARARGS: emit(IROp::VARARGS, {range(a, int(b) - 1)}); break;
             case LOP_RETURN:
                 emit(IROp::RETURN, {range(a, int(b) - 1)});
@@ -452,9 +465,44 @@ struct FunctionLifter
                 terminated = true;
                 break;
             case LOP_CMPPROTO: branch(IRCondition::PROTO_MISMATCH, {reg(a), IRImmediate{aux}}); break;
-            case LOP_NEWCLASS: case LOP_NEWCLASSMEMBER: case LOP_CONSTRUCT: case LOP_FINCONSTRUCT:
+            case LOP_NEWCLASS:
+            {
+                if (aux >= uint32_t(proto->sizek) || !ttisclass(&constant(aux)) || c > 1)
+                    fail(pc, "invalid experimental class shape");
+                const auto* cls = classvalue(&constant(aux));
+                IRClassShape shape{stringValue(cls->name), {}, cls->numberofprivatefields, c != 0};
+                for (uint32_t j = 0; j < cls->numberofinstancemembers - cls->numberofprivatefields; ++j)
+                    shape.publicFields.push_back(stringValue(cls->offsettomember[j]));
+                auto& ins = emit(IROp::NEWCLASS, {reg(a), std::move(shape)});
+                if (b != 255) ins.operands.push_back(reg(b));
+                break;
+            }
+            case LOP_NEWCLASSMEMBER:
+                if (b > LCMV_PRIVATE || (b == LCMV_PRIVATE && aux > 255)) fail(pc, "invalid class member");
+                emit(IROp::CLASSMEMBER, {reg(a), b == LCMV_PUBLIC ? k(aux) : IRPrivateMember{uint8_t(aux), true}, reg(c)});
+                break;
+            case LOP_CONSTRUCT:
+                if (aux >= proto->feedbackvecsize || proto->feedbackvec[aux].kind != FeedbackVectorSlotKind::CONSTRUCT)
+                    fail(pc, "missing constructor feedback");
+                emit(IROp::DUPTABLE, {reg(a), k(proto->feedbackvec[aux].construct.shape)});
+                break;
+            case LOP_FINCONSTRUCT: // The following CALL implements the ordinary constructor path.
+                if (next + c >= size || LUAU_INSN_OP(proto->code[next + c]) != LOP_CALL) fail(pc, "missing constructor call");
+                tableCalls[next + c] = true;
+                break;
             case LOP_GETPRIVATEFIELD: case LOP_SETPRIVATEFIELD:
-                fail(pc, "experimental class bytecode is not supported");
+            {
+                IRPrivateMember member{uint8_t(aux), bool(LUAU_INSN_AUX_STATIC(aux))};
+                if (op == LOP_SETPRIVATEFIELD)
+                    emit(IROp::SETPRIVATE, {reg(b), member, upval(c), reg(a)});
+                else
+                {
+                    bool namecall = LUAU_INSN_AUX_NAMECALL(aux);
+                    if (namecall) reg(a + 1);
+                    emit(namecall ? IROp::NAMECALLPRIVATE : IROp::GETPRIVATE, {reg(a), reg(b), member, upval(c)});
+                }
+                break;
+            }
             case LOP_BREAK: case LOP_NATIVECALL: case LOP_CAPTURE: case LOP__COUNT:
                 fail(pc, "unexpected runtime opcode or standalone CAPTURE");
             default:
