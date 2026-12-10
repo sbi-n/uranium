@@ -5,21 +5,37 @@
 
 namespace
 {
-struct Effects { std::vector<uint16_t> reads, writes; };
+struct Effects
+{
+    std::vector<uint16_t> reads, writes;
+    std::optional<uint16_t> packStart;
+    bool readsPack = false;
+    bool capturesDestination = false;
+};
 
-Effects effects(const IRInstruction& insn, uint16_t stack)
+Effects effects(const IRInstruction& insn, uint16_t stack, std::optional<uint16_t> openPack)
 {
     Effects e;
     auto read = [&](uint16_t r) { e.reads.push_back(r); };
     auto write = [&](uint16_t r) { e.writes.push_back(r); };
     auto range = [&](IRRegisterRange r, bool dest) {
-        int end = r.count < 0 ? stack : r.start + r.count;
+        int end = r.start + r.count;
+        if (r.count < 0)
+        {
+            if (dest)
+            {
+                e.packStart = r.start;
+                return;
+            }
+            if (!openPack || *openPack < r.start) throw std::runtime_error("SSA: dynamic range has no reaching result pack");
+            e.readsPack = true;
+            end = *openPack;
+        }
         for (int i = r.start; i < end; ++i) (dest ? e.writes : e.reads).push_back(uint16_t(i));
     };
     auto operand = [&](const IROperand& op) {
         if (auto r = std::get_if<IRRegister>(&op)) read(r->index);
         if (auto r = std::get_if<IRRegisterRange>(&op)) range(*r, false);
-        if (auto c = std::get_if<IRCapture>(&op); c && c->kind != IRCapture::Kind::UPVALUE) read(c->index);
     };
     const auto& o = insn.operands;
     switch (insn.op)
@@ -31,10 +47,25 @@ Effects effects(const IRInstruction& insn, uint16_t stack)
     case IROp::NAMECALL: case IROp::NAMECALLPRIVATE:
         operand(o[1]);
         write(std::get<IRRegister>(o[0]).index); write(std::get<IRRegister>(o[0]).index + 1); break;
+    case IROp::CLOSURE: case IROp::DUPCLOSURE:
+    {
+        auto dest = std::get<IRRegister>(o[0]).index;
+        write(dest);
+        for (size_t i = 2; i < o.size(); ++i)
+        {
+            auto capture = std::get<IRCapture>(o[i]);
+            if (capture.kind == IRCapture::Kind::UPVALUE) continue;
+            if (capture.index == dest) e.capturesDestination = true;
+            else read(capture.index);
+        }
+        break;
+    }
     case IROp::FORNPREP: case IROp::FORNLOOP: case IROp::FORGPREP: case IROp::FORGLOOP:
     {
         auto base = std::get<IRRegister>(o[0]).index;
         for (int i = 0; i < 3; ++i) read(base + i);
+        if (insn.op == IROp::FORNPREP || insn.op == IROp::FORGPREP)
+            for (int i = 0; i < 3; ++i) write(base + i);
         if (insn.op == IROp::FORNLOOP) write(base + 2);
         if (insn.op == IROp::FORGLOOP)
         {
@@ -80,15 +111,28 @@ SSAFunction analyze(const IRFunction& ir, const CFGFunction& cfg)
     {
         auto& block = result.blocks[b];
         block.liveIn.resize(stack); block.liveOut.resize(stack);
+        block.instructions.resize(ir.blocks[b].instructions.size());
+        if (!cfg.blocks[b].reachable) continue;
+        // The compiler keeps each open result sequence in a single block.
+        std::optional<SSAValueId> openPack;
         for (uint32_t i = 0; i < ir.blocks[b].instructions.size(); ++i)
         {
-            access[b].push_back(effects(ir.blocks[b].instructions[i], stack));
-            block.instructions.emplace_back();
-            for (auto r : access[b][i].reads) if (!defs[b][r]) uses[b][r] = true;
-            for (auto r : access[b][i].writes)
+            const auto& source = ir.blocks[b].instructions[i];
+            auto& insn = block.instructions[i];
+            const auto& effect = access[b].emplace_back(effects(source, stack,
+                openPack ? std::optional{result.values[*openPack].reg} : std::nullopt));
+            if (effect.readsPack) insn.packUse = openPack;
+            if (effect.readsPack || source.op == IROp::CALL) openPack.reset();
+            if (effect.packStart)
+            {
+                openPack = value(SSAValue::Kind::PACK, *effect.packStart, b, i);
+                insn.packDefinition = openPack;
+            }
+            for (auto r : effect.reads) if (!defs[b][r]) uses[b][r] = true;
+            for (auto r : effect.writes)
             {
                 defs[b][r] = true;
-                block.instructions.back().definitions.push_back({r, value(SSAValue::Kind::INSTRUCTION, r, b, i)});
+                insn.definitions.push_back({r, value(SSAValue::Kind::INSTRUCTION, r, b, i)});
             }
         }
     }
@@ -122,7 +166,8 @@ SSAFunction analyze(const IRFunction& ir, const CFGFunction& cfg)
             for (auto frontier : cfg.blocks[b].dominanceFrontier)
                 if (!placed[frontier] && result.blocks[frontier].liveIn[r])
                 {
-                    result.blocks[frontier].phis.push_back({r, value(SSAValue::Kind::PHI, r, frontier, 0), {}});
+                    auto& phi = result.blocks[frontier].phis.emplace_back(SSAPhi{r, value(SSAValue::Kind::PHI, r, frontier, 0), {}});
+                    if (frontier == 0) phi.inputs.push_back({std::nullopt, result.entryValues[r]});
                     placed[frontier] = true;
                     if (!queued[frontier]) { work.push_back(frontier); queued[frontier] = true; }
                 }
@@ -144,17 +189,11 @@ SSAFunction analyze(const IRFunction& ir, const CFGFunction& cfg)
             auto& insn = result.blocks[b].instructions[i];
             for (auto r : access[b][i].reads) insn.uses.push_back({r, stacks[r].back()});
             for (auto d : insn.definitions) push(d.reg, d.value);
-            // NEWCLOSURE writes its destination before processing captures, which
-            // matters for local recursive functions capturing their own register.
-            const auto& source = ir.blocks[b].instructions[i];
-            if (source.op == IROp::CLOSURE || source.op == IROp::DUPCLOSURE)
-                for (size_t c = 2; c < source.operands.size(); ++c)
-                    if (auto capture = std::get<IRCapture>(source.operands[c]); capture.kind != IRCapture::Kind::UPVALUE)
-                        for (auto& use : insn.uses)
-                            if (use.reg == capture.index) use.value = stacks[use.reg].back();
+            // A self-capture reads the closure just written by this instruction.
+            if (access[b][i].capturesDestination) insn.uses.push_back(insn.definitions.front());
         }
         for (auto s : cfg.blocks[b].successors)
-            for (auto& phi : result.blocks[s].phis) phi.inputs.emplace_back(b, stacks[phi.reg].back());
+            for (auto& phi : result.blocks[s].phis) phi.inputs.push_back({b, stacks[phi.reg].back()});
         return pushed;
     };
     // Preorder walk of the dominator tree with an explicit stack: a long
@@ -175,7 +214,8 @@ SSAFunction analyze(const IRFunction& ir, const CFGFunction& cfg)
         walk.pop_back();
     }
     for (auto& block : result.blocks)
-        for (auto& phi : block.phis) std::sort(phi.inputs.begin(), phi.inputs.end());
+        for (auto& phi : block.phis)
+            std::sort(phi.inputs.begin(), phi.inputs.end(), [](const auto& a, const auto& b) { return a.predecessor < b.predecessor; });
     return result;
 }
 }

@@ -320,7 +320,6 @@ struct FunctionLifter
             unsigned a = LUAU_INSN_A(word), b = LUAU_INSN_B(word), c = LUAU_INSN_C(word);
             int d = LUAU_INSN_D(word);
             uint32_t next = pc + length;
-            bool terminated = false;
             auto emit = [&](IROp irOp, std::vector<IROperand> operands) -> IRInstruction& {
                 block.instructions.push_back({irOp, pc, std::move(operands)});
                 return block.instructions.back();
@@ -332,7 +331,6 @@ struct FunctionLifter
                 operands.push_back(target());
                 operands.push_back(blockRef(next));
                 emit(IROp::BRANCH, std::move(operands));
-                terminated = true;
             };
             static constexpr IROp arithmetic[] = {IROp::ADD, IROp::SUB, IROp::MUL, IROp::DIV, IROp::MOD, IROp::POW};
             switch (op)
@@ -348,7 +346,7 @@ struct FunctionLifter
             case LOP_LOADNIL: emit(IROp::MOVE, {reg(a), IRConstantNil{}}); break;
             case LOP_LOADB:
                 emit(IROp::MOVE, {reg(a), IRConstantBool{b != 0}});
-                if (c) { emit(IROp::JUMP, {target()}); terminated = true; }
+                if (c) emit(IROp::JUMP, {target()});
                 break;
             case LOP_LOADN: emit(IROp::MOVE, {reg(a), IRConstantNumber{double(d)}}); break;
             case LOP_LOADK: emit(IROp::MOVE, {reg(a), k(d)}); break;
@@ -408,13 +406,9 @@ struct FunctionLifter
             }
             case LOP_GETVARARGS: emit(IROp::VARARGS, {range(a, int(b) - 1)}); break;
             case LOP_RETURN:
-                emit(IROp::RETURN, {range(a, int(b) - 1)});
-                terminated = true;
-                break;
+                emit(IROp::RETURN, {range(a, int(b) - 1)}); break;
             case LOP_JUMP: case LOP_JUMPBACK: case LOP_JUMPX:
-                emit(IROp::JUMP, {target()});
-                terminated = true;
-                break;
+                emit(IROp::JUMP, {target()}); break;
             case LOP_JUMPIF: case LOP_JUMPIFNOT:
                 branch(op == LOP_JUMPIF ? IRCondition::TRUTHY : IRCondition::FALSY, {reg(a)}); break;
             case LOP_JUMPIFEQ: case LOP_JUMPIFLE: case LOP_JUMPIFLT:
@@ -454,16 +448,11 @@ struct FunctionLifter
             }
             case LOP_FORNPREP: case LOP_FORNLOOP:
                 emit(op == LOP_FORNPREP ? IROp::FORNPREP : IROp::FORNLOOP, {reg(a), target(), blockRef(next)});
-                terminated = true;
                 break;
             case LOP_FORGPREP: case LOP_FORGPREP_NEXT: case LOP_FORGPREP_INEXT:
-                emit(IROp::FORGPREP, {reg(a), target()});
-                terminated = true;
-                break;
+                emit(IROp::FORGPREP, {reg(a), target()}); break;
             case LOP_FORGLOOP:
-                emit(IROp::FORGLOOP, {reg(a), IRImmediate{aux & 255}, target(), blockRef(next)});
-                terminated = true;
-                break;
+                emit(IROp::FORGLOOP, {reg(a), IRImmediate{aux & 255}, target(), blockRef(next)}); break;
             case LOP_CMPPROTO: branch(IRCondition::PROTO_MISMATCH, {reg(a), IRImmediate{aux}}); break;
             case LOP_NEWCLASS:
             {
@@ -508,7 +497,7 @@ struct FunctionLifter
             default:
                 fail(pc, "unsupported opcode " + std::to_string(op));
             }
-            if (next == block.endpc && !terminated)
+            if (next == block.endpc && (block.instructions.empty() || !block.instructions.back().isTerminator()))
             {
                 if (next == size) fail(pc, "function falls off the end");
                 emit(IROp::JUMP, {blockRef(next)});
@@ -519,7 +508,30 @@ struct FunctionLifter
 };
 } // namespace
 
-IRContext lift(std::string_view bytecode)
+bool IRInstruction::isTerminator() const
+{
+    return op == IROp::RETURN || successorCount() != 0;
+}
+
+unsigned IRInstruction::successorCount() const
+{
+    switch (op)
+    {
+    case IROp::JUMP: case IROp::FORGPREP: return 1;
+    case IROp::BRANCH: case IROp::FORNPREP: case IROp::FORNLOOP: case IROp::FORGLOOP: return 2;
+    default: return 0;
+    }
+}
+
+IRBlockRef IRInstruction::successor(unsigned index) const
+{
+    unsigned count = successorCount();
+    if (index < count && operands.size() >= count)
+        if (auto target = std::get_if<IRBlockRef>(&operands[operands.size() - count + index])) return *target;
+    throw std::runtime_error("IR: invalid successor operand");
+}
+
+IRContext lift(std::string_view bytecode, bool recoverFunctions)
 {
     if (bytecode.empty()) throw std::runtime_error("empty bytecode");
     std::unique_ptr<lua_State, decltype(&lua_close)> state(luaL_newstate(), lua_close);
@@ -550,7 +562,29 @@ IRContext lift(std::string_view bytecode)
     context.nativeModule = protos[0]->flags & LPF_NATIVE_MODULE;
     context.functions.reserve(protos.size());
     for (const Proto* proto : protos)
-        context.functions.push_back(FunctionLifter{state.get(), proto, ids}.run());
+    {
+        try
+        {
+            context.functions.push_back(FunctionLifter{state.get(), proto, ids}.run());
+        }
+        catch (const std::exception& error)
+        {
+            if (!recoverFunctions) throw;
+            // Keep the function's interface so that callers and closures still
+            // reconstruct; its body becomes a single empty return.
+            IRFunction stub{};
+            stub.id = ids.at(proto);
+            if (proto->debugname) stub.debugname = stringValue(proto->debugname);
+            stub.maxstacksize = proto->maxstacksize;
+            stub.upvalueCount = proto->nups;
+            stub.isVararg = proto->is_vararg != 0;
+            stub.error = error.what();
+            for (unsigned i = 0; i < proto->numparams && i < proto->maxstacksize; ++i)
+                stub.parameters.push_back({{uint8_t(i)}, std::nullopt});
+            stub.blocks.push_back({0, 0, uint32_t(proto->sizecode), {{IROp::RETURN, 0, {IRRegisterRange{0, 0}}}}});
+            context.functions.push_back(std::move(stub));
+        }
+    }
     return context;
 }
 
@@ -574,6 +608,7 @@ std::string dump(const IRContext& context)
         if (function.native) out << ", native";
         if (!function.id && context.nativeModule) out << ", native module";
         out << "]\n";
+        if (function.error) out << "  ; not lifted: " << *function.error << '\n';
         for (size_t i = 0; i < function.tables.size(); ++i)
         {
             out << "  t" << i << " = {";

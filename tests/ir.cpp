@@ -290,6 +290,14 @@ void errors()
     rejects(patched([](auto code, auto count) { code[count - 1] = LOP_LOADKX; }), "missing AUX");
     rejects(patched([](auto code, auto) { code[0] = LOP_CAPTURE; }), "standalone CAPTURE");
     rejects(patched([](auto code, auto) { code[0] = LOP_NEWCLASS; }), "experimental class");
+
+    // Recovery keeps the chunk and replaces only the function that can't be lifted.
+    auto recovered = lift(patched([](auto code, auto) { code[0] = 255; }), true);
+    const auto& stub = recovered.functions.at(0);
+    check(stub.error && stub.error->find("unknown opcode") != std::string::npos, "recovered function must keep its error");
+    check(stub.blocks.size() == 1 && stub.blocks[0].instructions.size() == 1 && stub.blocks[0].instructions[0].op == IROp::RETURN,
+        "recovered function must be a single return");
+    check(dump(recovered).find("; not lifted: ") != std::string::npos, "dump must show lift errors");
 }
 } // namespace
 

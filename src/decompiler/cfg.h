@@ -28,7 +28,7 @@ struct CFGFunction
 
 struct CFGContext
 {
-    IRContext ir;
+    IRContext ir; // IR with specialization guards reduced to their fallback jumps.
     std::vector<CFGFunction> functions;
 };
 

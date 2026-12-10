@@ -74,20 +74,18 @@ CFGFunction analyze(const IRFunction& function)
     for (uint32_t b = 0; b < n; ++b)
     {
         const auto& block = function.blocks[b];
-        if (block.id != b || block.instructions.empty()) throw std::runtime_error("CFG: invalid block");
+        if (block.id != b || block.instructions.empty() || !block.instructions.back().isTerminator())
+            throw std::runtime_error("CFG: invalid block");
         const auto& term = block.instructions.back();
-        for (const auto& operand : term.operands)
-            if (auto ref = std::get_if<IRBlockRef>(&operand))
-            {
-                if (ref->ref >= n) throw std::runtime_error("CFG: invalid successor");
-                // CMPPROTO guards an inlined specialization. Its ordinary call fallback
-                // is valid for every function identity and doesn't require VM internals.
-                if (term.op == IROp::BRANCH && std::get<IRCondition>(term.operands[0]) == IRCondition::PROTO_MISMATCH
-                    && ref->ref != std::get<IRBlockRef>(term.operands[term.operands.size() - 2]).ref)
-                    continue;
-                appendUnique(cfg.blocks[b].successors, ref->ref);
-                appendUnique(cfg.blocks[ref->ref].predecessors, b);
-            }
+        for (unsigned i = 0; i < term.successorCount(); ++i)
+        {
+            auto target = term.successor(i).ref;
+            if (target >= n) throw std::runtime_error("CFG: invalid successor");
+            auto& successors = cfg.blocks[b].successors;
+            if (!successors.empty() && successors.front() == target) continue;
+            successors.push_back(target);
+            cfg.blocks[target].predecessors.push_back(b);
+        }
     }
 
     // Dominators over the blocks reachable from the entry.
@@ -133,23 +131,35 @@ CFGFunction analyze(const IRFunction& function)
     }
     auto dominates = [&](uint32_t a, uint32_t b) { return enter[a] <= enter[b] && leave[b] <= leave[a]; };
 
-    // Postdominators use a synthetic exit (index n). Blocks in non-terminating
-    // SCCs have no real postdominator; an extra edge from each such block to
-    // the exit keeps the result conservative.
-    std::vector<bool> reachesExit(n);
+    // Postdominators use a synthetic exit (index n). An endless loop (often a
+    // function's last statement) never reaches it, so one block of each such
+    // loop gets an extra edge to the exit: the deepest block in reverse
+    // postorder, which is on a cycle. Code before the loop then keeps its own
+    // postdominators instead of all of them collapsing to the exit.
+    std::vector<bool> reachesExit(n), virtualExit(n);
     std::vector<uint32_t> work;
+    auto propagate = [&] {
+        while (!work.empty())
+        {
+            uint32_t b = work.back(); work.pop_back();
+            if (reachesExit[b]) continue;
+            reachesExit[b] = true;
+            for (auto p : cfg.blocks[b].predecessors) if (cfg.blocks[p].reachable) work.push_back(p);
+        }
+    };
     for (auto b : order) if (cfg.blocks[b].successors.empty()) work.push_back(b);
-    while (!work.empty())
-    {
-        uint32_t b = work.back(); work.pop_back();
-        if (reachesExit[b]) continue;
-        reachesExit[b] = true;
-        for (auto p : cfg.blocks[b].predecessors) if (cfg.blocks[p].reachable) work.push_back(p);
-    }
+    propagate();
+    for (size_t i = order.size(); i-- > 0;)
+        if (!reachesExit[order[i]])
+        {
+            virtualExit[order[i]] = true;
+            work.push_back(order[i]);
+            propagate();
+        }
     std::vector<std::vector<uint32_t>> reverse(n + 1), reversePredecessors(n + 1);
     for (auto b : order)
     {
-        if (cfg.blocks[b].successors.empty() || !reachesExit[b])
+        if (cfg.blocks[b].successors.empty() || virtualExit[b])
         {
             reverse[n].push_back(b);
             reversePredecessors[b].push_back(n);
@@ -164,35 +174,32 @@ CFGFunction analyze(const IRFunction& function)
     for (auto b : order) cfg.blocks[b].immediatePostDominator = ipdom[b];
 
     std::map<uint32_t, CFGLoop> loops;
-    std::vector<uint32_t> inLoop(n, UINT32_MAX); // Last back edge that collected the block.
-    uint32_t backEdge = 0;
     for (uint32_t b = 0; b < n; ++b)
         if (cfg.blocks[b].reachable)
             for (auto h : cfg.blocks[b].successors)
                 if (dominates(h, b))
                 {
                     auto& loop = loops.try_emplace(h, CFGLoop{h, {h}, {}, {}}).first->second;
-                    appendUnique(loop.latches, b);
-                    // Blocks that reach the latch without passing through the header.
-                    ++backEdge;
-                    inLoop[h] = backEdge;
-                    work = {b};
-                    while (!work.empty())
-                    {
-                        auto node = work.back(); work.pop_back();
-                        if (inLoop[node] == backEdge) continue;
-                        inLoop[node] = backEdge;
-                        loop.blocks.push_back(node);
-                        for (auto p : cfg.blocks[node].predecessors) if (cfg.blocks[p].reachable) work.push_back(p);
-                    }
+                    loop.latches.push_back(b);
                 }
+    std::vector<uint32_t> inLoop(n, UINT32_MAX); // Header of the last loop that visited each block.
     for (auto& [header, loop] : loops)
     {
+        // Collect all blocks that reach a latch without passing through the header.
+        inLoop[header] = header;
+        work = loop.latches;
+        while (!work.empty())
+        {
+            auto node = work.back(); work.pop_back();
+            if (inLoop[node] == header) continue;
+            inLoop[node] = header;
+            loop.blocks.push_back(node);
+            for (auto p : cfg.blocks[node].predecessors) if (cfg.blocks[p].reachable) work.push_back(p);
+        }
         std::sort(loop.blocks.begin(), loop.blocks.end());
-        loop.blocks.erase(std::unique(loop.blocks.begin(), loop.blocks.end()), loop.blocks.end());
         for (auto b : loop.blocks)
             for (auto s : cfg.blocks[b].successors)
-                if (!std::binary_search(loop.blocks.begin(), loop.blocks.end(), s)) appendUnique(loop.exits, s);
+                if (inLoop[s] != header) appendUnique(loop.exits, s);
         std::sort(loop.exits.begin(), loop.exits.end());
         cfg.loops.push_back(std::move(loop));
     }
@@ -204,6 +211,18 @@ CFGContext buildCFG(IRContext ir)
 {
     CFGContext result{std::move(ir), {}};
     result.functions.reserve(result.ir.functions.size());
-    for (const auto& function : result.ir.functions) result.functions.push_back(analyze(function));
+    for (auto& function : result.ir.functions)
+    {
+        for (auto& block : function.blocks)
+        {
+            if (block.instructions.empty()) continue;
+            auto& term = block.instructions.back();
+            // The ordinary call fallback is valid for every function identity.
+            if (term.op != IROp::BRANCH || term.operands.empty()) continue;
+            if (auto condition = std::get_if<IRCondition>(&term.operands.front()); condition && *condition == IRCondition::PROTO_MISMATCH)
+                term = {IROp::JUMP, term.pc, {term.successor(0)}};
+        }
+        result.functions.push_back(analyze(function));
+    }
     return result;
 }

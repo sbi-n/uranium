@@ -68,6 +68,10 @@ struct IRInstruction
     std::vector<IROperand> operands;
     bool argumentsBeforeCallee = false; // CALL from a FASTCALL fallback sequence.
     bool tableCall = false; // CALL preceded by FINCONSTRUCT (callee { ... }).
+
+    bool isTerminator() const;
+    unsigned successorCount() const;
+    IRBlockRef successor(unsigned index) const; // Taken target first, then fallthrough.
 };
 
 struct IRBlock
@@ -104,6 +108,9 @@ struct IRFunction
     uint8_t upvalueCount;
     bool isVararg;
     bool native = false; // Declared with the @native attribute.
+    // Set when this function's bytecode could not be lifted. Its blocks then
+    // hold a single empty RETURN, and the decompiler emits an error stub.
+    std::optional<std::string> error;
     std::vector<IRParameter> parameters;
     std::vector<IRLocal> locals;
     std::vector<IRTable> tables;
@@ -117,6 +124,8 @@ struct IRContext
 };
 
 // Accepts compiler-produced Luau bytecode. Throws std::runtime_error on load/lift errors.
+// With `recoverFunctions`, a function whose code cannot be lifted is replaced by a
+// stub carrying IRFunction::error instead, and only a load failure still throws.
 // The returned IR owns its data and remains valid after the temporary VM is closed.
-IRContext lift(std::string_view bytecode);
+IRContext lift(std::string_view bytecode, bool recoverFunctions = false);
 std::string dump(const IRContext& context);

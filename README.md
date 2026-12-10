@@ -35,7 +35,7 @@ ctest --test-dir build --output-on-failure
 ```
 
 Luau is fetched by CMake (`FetchContent`) from a pinned release tag, `URANIUM_LUAU_TAG` in
-`CMakeLists.txt` (currently `0.748`), and verified against `URANIUM_LUAU_SHA256`. To upgrade, change
+`CMakeLists.txt` (currently `0.749`), and verified against `URANIUM_LUAU_SHA256`. To upgrade, change
 both:
 
 ```bash
@@ -89,7 +89,9 @@ records the `@native` attribute and `IRContext::nativeModule` the `--!native` ho
 Fast-call hints use their ordinary fallback instructions; their `CALL` retains
 `argumentsBeforeCallee` so expression reconstruction preserves the fallback lookup order.
 Coverage counters, NOPs, and vararg stack setup are omitted. Runtime-only instructions and invalid instruction boundaries raise `std::runtime_error`. Input must be compiler-produced bytecode: the Luau loader is
-not a validator for arbitrary binary data.
+not a validator for arbitrary binary data. `lift(bytecode, true)` instead replaces a function that
+can't be lifted with a stub (a single empty `RETURN`) whose `IRFunction::error` holds the message;
+only a load failure still throws.
 
 ## Decompiler
 
@@ -100,7 +102,24 @@ std::string source = decompile(bytecode);
 ```
 
 Link against `uranium_decompiler`. The API returns source rather than writing to stdout;
-loading and reconstruction failures throw `std::runtime_error`.
+bytecode that the Luau loader rejects throws `std::runtime_error`. Every function of loadable
+bytecode is recovered:
+
+1. Structured control flow, as described below.
+2. When a function's control flow can't be structured, a register-level state machine: one local per
+   VM register, and the basic blocks as states of a `while true do ... end` loop (`if state == n then
+   ... end`). `for` loops remain `for` statements. Registers captured by reference are kept in
+   one-element tables that are replaced where the VM closes upvalues, so closures created in loops
+   still get their own variables. Registers past 120 are stored in a table.
+3. When a function's bytecode can't be lifted at all, a stub with the same parameters that raises
+   `error("uranium: could not decompile this function: ...")`.
+
+`decompile` compiles its own output with the bundled compiler. If the compiler rejects it (for
+example, a scope over Luau's limits), the function containing the error is emitted as a state machine,
+and this repeats until the output compiles; if none does, the first output is returned after a
+`-- uranium: warning:` comment with the compiler's message. A state machine starts with a
+`-- uranium:` comment giving the reason. `buildAST` reports which recovery each function used in
+`ASTFunction::recovery`, and `ASTOptions` can request state machines explicitly.
 
 The CLI requires an input file or `-` for standard input. By default it reads compiled
 Luau bytecode and writes decompiled source to standard output. Use `--source` to compile
@@ -128,12 +147,15 @@ auto ast = buildAST(ssa);
 std::string source = printAST(ast);
 ```
 
-- CFG: reachable edges, dominators, postdominators, dominance frontiers, and natural loops.
+- CFG: edges from IR terminators, dominators, postdominators, dominance frontiers, and natural
+  loops. `buildCFG` lowers prototype guards in the owned IR to ordinary fallback jumps.
 - SSA: register liveness, pruned phi placement, dominator-tree renaming, and explicit
-  definitions/uses, including call result ranges and loop control registers.
+  definitions and uses for scalar registers and open result packs. Phi inputs record the
+  incoming block or function entry.
 - AST: lexical declarations, expressions, conditions, `if`/`elseif`, `while`, `repeat`,
   numeric/generic `for`, `break`/`continue`, tables, methods, closures, and multiple returns.
-  Reference captures remain shared; value captures remain snapshots.
+  Expressions carry typed literals and operators. Reference captures remain shared,
+  and value captures remain snapshots.
 
 Output uses current Luau syntax where the bytecode determines it:
 
@@ -145,7 +167,7 @@ Output uses current Luau syntax where the bytecode determines it:
 - `@native` on functions and the `--!native` hot comment.
 - `const` and `const function` for initialized bindings with a single write across the chunk,
   including writes inside closures. Updating a table field keeps its binding eligible for `const`.
-- Experimental class bytecode (Luau 0.748, version 100) reconstructs class declarations,
+- Experimental class bytecode (Luau 0.749, version 100) reconstructs class declarations,
   public and private members, constructors, and `open class` / `extends`. Private slots receive
   consistent generated names. Running this output requires a Luau runtime with classes enabled.
 
@@ -154,7 +176,7 @@ String-key accesses use the property name (`hello` for both `t.hello` and `t["he
 Calls use their last valid identifier string argument, including service/child lookups,
 attribute lookups, and `Instance.new`. `require` uses the module binding or property;
 `GetChildren()` becomes `Children`, `Clone()` becomes `clone`, and two-result `pcall`
-assignments use `ok` and `result`. Valid local and function debug names take precedence
+assignments use `ok` and `result`. `a and b` takes the name of `b`, and `a or b` that of `a`. Valid local and function debug names take precedence
 when available, except for parameters, table constructors, and numeric loop indices.
 
 Parameters use `p1`, `p2`, ...; tables use `t1`, `t2`, ...; numeric literals use `n1`,
@@ -197,10 +219,14 @@ return add(2)
 
 The decompiler recovers source structure from compiler-produced bytecode. Comments,
 type annotations, local names absent from debug information, and code removed or transformed
-by compiler optimizations cannot be recovered exactly. Unrepresentable control flow is reported as
-an error instead of emitting incomplete source. Tests recompile and execute recovered
-chunks, compare results with the originals, and cover optimization levels 0–2 with and
-without debug information.
+by compiler optimizations cannot be recovered exactly. Code that the compiler shares between paths
+(the tail of `a and b or c`) is repeated in each path. A `return` of a function inlined at `-O2` that
+leaves a loop becomes `exit = n` and `break`, followed by a branch on `exit`. When more locals would be
+in scope than Luau allows, statements whose locals aren't used later are grouped in `do ... end`, and a
+long-lived local is declared before the group. A table constructor whose values need statements, and
+which ends in a multiple-result call, is filled with `table.move(table.pack(...), ...)`. Tests recompile
+and execute recovered chunks, compare results with the originals, and cover optimization levels 0–2
+with and without debug information.
 
 ## Abstract
 

@@ -5,6 +5,7 @@
 #include "lualib.h"
 
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -670,6 +671,201 @@ void modernSyntax()
     check(decompiled("local function f() end return f").find("native") == npos, "functions are not native by default");
 }
 
+std::vector<ASTFunction::Recovery> recoveries(const ASTContext& ast)
+{
+    std::vector<ASTFunction::Recovery> result;
+    std::function<void(const ASTBlock&)> block;
+    std::function<void(const ASTExpr&)> expression = [&](const ASTExpr& e) {
+        if (!e) return;
+        if (e->function) { result.push_back(e->function->recovery); block(e->function->body); }
+        for (const auto& child : e->children) expression(child);
+        for (const auto& field : e->fields) { expression(field.key); expression(field.value); }
+    };
+    block = [&](const ASTBlock& body) {
+        for (const auto& s : body)
+        {
+            for (const auto& e : s.lhs) expression(e);
+            for (const auto& e : s.rhs) expression(e);
+            expression(s.condition); block(s.body); block(s.alternative);
+        }
+    };
+    result.push_back(ast.entry->recovery);
+    block(ast.entry->body);
+    return result;
+}
+
+// Shapes that used to make recovery fail. Each must round-trip with
+// structured control flow at every optimization level.
+void controlFlowShapes()
+{
+    const char* shapes[] = {
+        // A shared tail: `c` runs after `a` fails or `b` is falsy.
+        R"(local function f(a, b, c, d)
+            return (((a == 7 and b >= 6) and c) and (d < 4 and (a ~= 2 and b or 9) or a + d) or b)
+        end return f(7, 6, true, 3), f(7, 6, true, 5), f(1, 2, false, 3), f(7, 6, false, 1), f(2, false, true, 3))",
+        // Jump threading sends the latch's back edge past an empty header.
+        R"(local n = 0 for i = 0, -1 do do continue end end
+        for i = 1, 4 do if i == 2 then continue end n += i end return n)",
+        // `continue` evaluates an `until` condition that loads a constant.
+        R"(local n, s = 0, 0 repeat n += 1 if n % 2 == 0 then continue end s += n until n >= 7 return n, s)",
+        // Breaks from a nested endless loop lead to the outer loop's back edge.
+        R"(local function f(tags)
+            local i, n = 0, 0
+            while true do
+                i += 1
+                if i > #tags then return n end
+                while true do
+                    n += 1
+                    if tags[i] == 1 then n += 10 break elseif n > 20 then break end
+                end
+            end
+        end return f({1, 3, 1}), f({}))",
+        // At -O2 the inlined `return` leaves the loop and skips `return false`.
+        R"(local function contains(t, v)
+            for _, x in t do if x == v then return true end end
+            return false
+        end
+        local log = {}
+        local function check(t, v)
+            log[#log + 1] = tostring(contains(t, v))
+            for i = 1, 2 do log[#log + 1] = i end
+        end
+        check({1, 2}, 2) check({1, 2}, 3) check({}, 1)
+        return table.concat(log, ","))",
+        // List values that need control flow, ending in an open call.
+        R"(local function f(a, b) local t = {a and 1 or 2, b and 3 or (a and 4), select(2, 1, 2, 3)} return #t, t[2], t[4] end
+        return f(true, false), f(false, true))",
+    };
+    for (const char* source : shapes)
+    {
+        auto expected = evaluate(source);
+        for (int optimization : {0, 1, 2})
+            for (int debug : {0, 2})
+            {
+                Luau::CompileOptions options; options.optimizationLevel = optimization; options.debugLevel = debug;
+                std::string context = " (opt=" + std::to_string(optimization) + ", debug=" + std::to_string(debug) + "):\n";
+                auto bytecode = Luau::compile(source, options);
+                auto output = decompile(bytecode);
+                check(evaluate(output) == expected, "control-flow shape changed results" + context + output);
+                for (auto recovery : recoveries(buildAST(buildSSA(buildCFG(lift(bytecode))))))
+                    check(recovery == ASTFunction::Recovery::STRUCTURED, "control-flow shape needed a fallback" + context + output);
+            }
+    }
+}
+
+// The register-level state machine must preserve semantics for any function,
+// including captured registers that are closed per loop iteration.
+void stateMachines()
+{
+    const char* sources[] = {
+        R"(local fs = {}
+        for i = 1, 3 do local c = i * 10 fs[i] = function(d) c += d return c end if i == 2 then c += 100 end end
+        local total = 0 local k = 0
+        while k < #fs do k += 1 total += fs[k](1) + fs[k](2) end
+        return total)",
+        R"(local o = {v = 1} function o:add(d, ...) self.v += d + select("#", ...) return self.v, ... end
+        local a, b, c = o:add(2, "x", "y") local t = {o:add(1, 7, 8, 9)} return a, b, c, #t, t[4])",
+        R"(local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end
+        local s = 0 for _, v in {fib(5), fib(6)} do s += v end
+        local n = 0 repeat n += 1 if n == 2 then continue end s += n until n >= 4 return s, n)",
+        // Jump threading sends both of the latch's edges past the body.
+        R"(local n = 0 for _ = 1, 3 do for k in {1} do break end n += 1 end
+        local ok = pcall(function() for k in n do break end end) return n, ok)",
+        R"(local log = "" local x = 0
+        local function bump() x += 1 return x end
+        for i = 10, 1, -3 do log ..= i .. (if i % 2 == 0 then "e" else "o") if i < 3 then break end end
+        return log, bump(), bump(), x, `{x}:{log}`)",
+    };
+    ASTOptions options; options.allStateMachines = true;
+    for (const char* source : sources)
+        for (int optimization : {0, 1, 2})
+            for (int debug : {0, 2})
+            {
+                Luau::CompileOptions compile; compile.optimizationLevel = optimization; compile.debugLevel = debug;
+                auto ast = buildAST(buildSSA(buildCFG(lift(Luau::compile(source, compile)))), options);
+                for (auto recovery : recoveries(ast))
+                    check(recovery == ASTFunction::Recovery::STATE_MACHINE, "state machine was not used");
+                auto output = printAST(ast);
+                check(output.find("state == ") != std::string::npos, "state machine output expected:\n" + output);
+                check(evaluate(output) == evaluate(source), "state machine changed results (opt=" + std::to_string(optimization) +
+                    ", debug=" + std::to_string(debug) + "):\n" + output);
+            }
+
+    // A function whose bytecode can't be lifted keeps its interface and raises.
+    Luau::CompileOptions compile; compile.optimizationLevel = 0;
+    auto ir = lift(Luau::compile("local function f(a) return a + 1 end return pcall(f, 1)", compile));
+    auto& broken = ir.functions.at(1);
+    broken.error = "test";
+    broken.blocks = {{0, 0, 1, {{IROp::RETURN, 0, {IRRegisterRange{0, 0}}}}}};
+    auto output = printAST(buildAST(buildSSA(buildCFG(std::move(ir)))));
+    check(output.find("error(\"uranium: could not decompile this function: test\")") != std::string::npos, "lift errors need a stub:\n" + output);
+    check(evaluate(output).starts_with("1:0|5:"), "stub must raise its error:\n" + output);
+}
+
+// Common idioms must read like their source, not like the tests they compile to.
+void readableOutput()
+{
+    Luau::CompileOptions options; options.optimizationLevel = 1; options.debugLevel = 0;
+    constexpr auto npos = std::string::npos;
+    auto idioms = decompile(Luau::compile(R"(local a, b, c, d, t, f, g = ...
+        local v1 = a and b or c local v2 = a and f() or g() local v3 = a and b and c or d local v4 = a or b or c
+        local v5 = not a and b or c local v6 = t.a and t.a.b or nil local v7 = a == b or c ~= d
+        local v8 = a and a.b and a.b.c local v9 = (a or b) and c
+        print(v1, v2, v3, v4, v5, v6, v7, v8, v9) return a and b or c)", options));
+    for (const char* expected : {"= v1 and v2 or v3\n", "= v1 and v6() or v7()\n", "= v1 and v2 and v3 or v4\n", "= v1 or v2 or v3\n",
+             "= not v1 and v2 or v3\n", "= v5.a and v5.a.b or nil\n", "= v1 == v2 or v3 ~= v4\n", "= v1 and v1.b and v1.b.c\n",
+             "= (v1 or v2) and v3\n", "return v1 and v2 or v3\n"})
+        check(idioms.find(expected) != npos, std::string("idiom should be one expression: ") + expected + "\n" + idioms);
+    check(idioms.find(" = false") == npos, "idioms must not need flags:\n" + idioms);
+
+    const char* falsy = R"(local out = {}
+        local function test(a, k) local p = a and (a * 2) out[#out + 1] = tostring(p)
+            out[#out + 1] = tostring(not a and k) out[#out + 1] = tostring((a and k) or k) return p end
+        test(false, false) test(nil, false) test(3, nil) test(false, nil) return table.concat(out, ","))";
+    check(evaluate(decompile(Luau::compile(falsy, options))) == evaluate(falsy), "false and nil must stay distinct");
+
+    // `if a then local x = f() if x then use(x) end end` stays nested.
+    auto nested = decompile(Luau::compile(R"(local n, use = ...
+        if n then local x = n:Get() if x then use(x) end end)", options));
+    check(nested.find(" = false") == npos && nested.find("if v1 then") != npos, "tests using their own values stay nested:\n" + nested);
+
+    // Code before a function's endless loop keeps its structure.
+    auto endless = decompile(Luau::compile(R"(local p, s = ...
+        local speed = p and p:GetAttribute("Speed") or 16
+        local mode = (speed > 20 and "fast") or (speed > 10 and "normal") or "slow"
+        while true do task.wait(1) print(mode, speed) end)", options));
+    check(endless.find("state == ") == npos && endless.find("const Speed = v1 and v1:GetAttribute(\"Speed\") or 16") != npos,
+        "an endless loop must not hide the joins before it:\n" + endless);
+
+    // Table templates fold into constructors even when the table is captured later.
+    auto module = decompile(Luau::compile(R"(local M = {name = tostring(1), size = #"abc", list = {}}
+        function M.get() return M.name end return M)", options));
+    check(module.find("= 0") == npos && module.find("name = tostring(1)") != npos, "template placeholders must not leak:\n" + module);
+    check(decompile(Luau::compile("local s = ... assert(#s > 0, 'empty')", options)).find("not not") == npos, "comparisons are already booleans");
+}
+
+// Output must stay within Luau's limits: 200 locals in scope, 255 registers.
+void compilerLimits()
+{
+    std::string scoped = "local out = 0\n";
+    for (int i = 0; i < 300; ++i)
+        scoped += "do local function f" + std::to_string(i) + "() return " + std::to_string(i) + " end out += f" + std::to_string(i) + "() end\n";
+    scoped += "return out";
+    std::string chain = "local f = function(x) return x * 2 % 1000 + 1 end local x = 1\n";
+    for (int i = 0; i < 400; ++i) chain += "x = f(x)\n";
+    chain += "return x";
+    for (const auto& source : {scoped, chain})
+        for (int optimization : {0, 1, 2})
+            for (int debug : {0, 2})
+            {
+                Luau::CompileOptions options; options.optimizationLevel = optimization; options.debugLevel = debug;
+                auto bytecode = Luau::compile(source, options);
+                auto output = decompile(bytecode);
+                check(output.find("state == ") == std::string::npos, "limits should not need a state machine");
+                check(evaluate(output) == evaluate(source), "large scopes and call chains must compile and run");
+            }
+}
+
 // These shapes used to take minutes (and nest every statement into the
 // previous `if`); they must stay fast and flat.
 void largeInputs()
@@ -728,7 +924,7 @@ int main(int argc, char** argv)
             return 0;
         }
         roundTrips(); branchRecovery(); stagesAndNames(); inliningAndDebugNames(); callbackInlining(); argumentAliases(); singleUseCallAndStoreValues();
-        modernSyntax(); largeInputs();
+        modernSyntax(); largeInputs(); controlFlowShapes(); stateMachines(); compilerLimits(); readableOutput();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

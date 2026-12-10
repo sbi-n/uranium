@@ -12,8 +12,8 @@ endif()
 # Luau is pinned to a release tag. To upgrade, change the tag and the archive hash:
 #   curl -sL https://github.com/luau-lang/luau/archive/refs/tags/<tag>.tar.gz | shasum -a 256
 # Set FETCHCONTENT_SOURCE_DIR_LUAU=/path/to/luau to build against a local checkout.
-set(URANIUM_LUAU_TAG 0.748)
-set(URANIUM_LUAU_SHA256 810b13d1480a7a2efa66fe356d7e551d2ba3548823a69a4df5a6597f2beb35e5)
+set(URANIUM_LUAU_TAG 0.749)
+set(URANIUM_LUAU_SHA256 ba0305786382ea428a79cf6db3a89fef7ae56e129e188cd7d0d791949c21f031)
 
 set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
 set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -23,7 +23,7 @@ include(FetchContent)
 FetchContent_Declare(luau
     URL https://github.com/luau-lang/luau/archive/refs/tags/${URANIUM_LUAU_TAG}.tar.gz
     URL_HASH SHA256=${URANIUM_LUAU_SHA256}
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    DOWNLOAD_EXTRACT_TIMESTAMP FALSE
     EXCLUDE_FROM_ALL
     SYSTEM
 )
@@ -39,7 +39,7 @@ add_library(uranium_decompiler
         src/decompiler/ast.cpp
         src/decompiler/decompiler.cpp
 )
-target_link_libraries(uranium_decompiler PUBLIC uranium_ir)
+target_link_libraries(uranium_decompiler PUBLIC uranium_ir PRIVATE Luau.Compiler)
 
 add_executable(uranium main.cpp)
 target_link_libraries(uranium PRIVATE uranium_decompiler Luau.Compiler)

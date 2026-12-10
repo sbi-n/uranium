@@ -6,9 +6,9 @@ using SSAValueId = uint32_t;
 
 struct SSAValue
 {
-    enum class Kind { UNDEFINED, PARAMETER, INSTRUCTION, PHI };
+    enum class Kind { UNDEFINED, PARAMETER, INSTRUCTION, PHI, PACK };
     Kind kind;
-    uint16_t reg;
+    uint16_t reg; // First register for a PACK.
     uint32_t block;
     uint32_t instruction;
 };
@@ -23,14 +23,21 @@ struct SSAInstruction
 {
     std::vector<SSARegisterValue> uses;
     std::vector<SSARegisterValue> definitions;
+    std::optional<SSAValueId> packUse;
+    std::optional<SSAValueId> packDefinition;
+};
+
+struct SSAPhiInput
+{
+    std::optional<uint32_t> predecessor; // Empty on function entry.
+    SSAValueId value;
 };
 
 struct SSAPhi
 {
     uint16_t reg;
     SSAValueId result;
-    // (Predecessor block, value). Block 0 also receives entryValues[reg] on function entry.
-    std::vector<std::pair<uint32_t, SSAValueId>> inputs;
+    std::vector<SSAPhiInput> inputs;
 };
 
 struct SSABlock
