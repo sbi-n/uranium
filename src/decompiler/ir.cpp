@@ -92,6 +92,8 @@ std::string operandText(const IROperand& operand)
     return out.str();
 }
 
+// One bytecode instruction with its AUX word and, for closures, the child
+// function (`length` includes the CAPTURE words that follow).
 struct Decoded
 {
     uint32_t pc;
@@ -104,6 +106,20 @@ struct Decoded
 
 using FunctionIds = std::unordered_map<const Proto*, uint32_t>;
 
+// The parts of a function's interface that need no decoding.
+IRFunction interfaceOf(const Proto* proto, uint32_t id)
+{
+    IRFunction function{};
+    function.id = id;
+    if (proto->debugname) function.debugname = stringValue(proto->debugname);
+    function.maxstacksize = proto->maxstacksize;
+    function.upvalueCount = proto->nups;
+    function.isVararg = proto->is_vararg != 0;
+    return function;
+}
+
+// Lifts one function: decodes its bytecode, splits it into basic blocks, and
+// translates each instruction. Throws on anything a compiler wouldn't emit.
 struct FunctionLifter
 {
     lua_State* state;
@@ -111,6 +127,10 @@ struct FunctionLifter
     const FunctionIds& ids;
     IRFunction function{};
     std::unordered_map<const LuaTable*, uint32_t> tableIds{};
+    static constexpr uint32_t noBlock = UINT32_MAX;
+    std::vector<uint32_t> blockIds{}; // By bytecode PC: the block starting there, or noBlock.
+    // By bytecode PC of a CALL: it is a fast call's fallback, or a constructor call.
+    std::vector<bool> fastcalls{}, tableCalls{};
 
     [[noreturn]] void fail(uint32_t pc, const std::string& message) const
     {
@@ -208,8 +228,9 @@ struct FunctionLifter
         for (uint32_t pc = 0; pc < uint32_t(proto->sizecode);)
         {
             Instruction word = proto->code[pc];
-            auto op = LuauOpcode(LUAU_INSN_OP(word));
-            if (op >= LOP__COUNT) fail(pc, "unknown opcode");
+            const unsigned opcode = LUAU_INSN_OP(word);
+            if (opcode >= LOP__COUNT) fail(pc, "unknown opcode");
+            const auto op = LuauOpcode(opcode);
             uint32_t length = Luau::getOpLength(op);
             if (length > uint32_t(proto->sizecode) - pc) fail(pc, "missing AUX word");
             uint32_t aux = length == 2 ? proto->code[pc + 1] : 0;
@@ -246,13 +267,36 @@ struct FunctionLifter
 
     IRFunction run()
     {
-        function.id = ids.at(proto);
-        if (proto->debugname) function.debugname = stringValue(proto->debugname);
-        function.maxstacksize = proto->maxstacksize;
-        function.upvalueCount = proto->nups;
-        function.isVararg = proto->is_vararg != 0;
+        function = interfaceOf(proto, ids.at(proto));
         // The entry proto's LPF_NATIVE_FUNCTION only reports that some child is native.
         function.native = function.id != 0 && (proto->flags & LPF_NATIVE_FUNCTION);
+        readLocals();
+        const auto code = decode();
+        if (code.empty()) fail(0, "empty function");
+        splitBlocks(code);
+        const auto size = uint32_t(proto->sizecode);
+        fastcalls.assign(size, false);
+        tableCalls.assign(size, false);
+        size_t blockIndex = 0;
+        for (const auto& insn : code)
+        {
+            while (insn.pc >= function.blocks[blockIndex].endpc) ++blockIndex;
+            IRBlock& block = function.blocks[blockIndex];
+            translate(insn, block);
+            // A block that falls through into the next one ends with an explicit jump.
+            uint32_t next = insn.pc + insn.length;
+            if (next == block.endpc && (block.instructions.empty() || !block.instructions.back().isTerminator()))
+            {
+                if (next == size) fail(insn.pc, "function falls off the end");
+                block.instructions.push_back({IROp::JUMP, insn.pc, {blockRef(next)}});
+            }
+        }
+        return std::move(function);
+    }
+
+    // Parameters, with their debug names, and the other debug locals.
+    void readLocals()
+    {
         for (unsigned i = 0; i < proto->numparams; ++i)
         {
             IRParameter parameter{reg(i), std::nullopt};
@@ -273,29 +317,32 @@ struct FunctionLifter
             if (local.startpc)
                 function.locals.push_back({reg(local.reg), uint32_t(local.startpc), uint32_t(local.endpc), stringValue(local.varname)});
         }
+    }
 
-        const auto code = decode();
-        if (code.empty()) fail(0, "empty function");
+    static bool hasJumpTarget(const Decoded& insn)
+    {
+        return Luau::isJumpD(insn.op) || insn.op == LOP_JUMPX || (insn.op == LOP_LOADB && LUAU_INSN_C(insn.word));
+    }
+
+    // Creates the basic blocks. One starts at the entry, at each jump target,
+    // and after each jump or return.
+    void splitBlocks(const std::vector<Decoded>& code)
+    {
         const auto size = uint32_t(proto->sizecode);
         std::vector<bool> starts(size), leaders(size);
         leaders[0] = true;
-        auto hasTarget = [](const Decoded& insn) {
-            return Luau::isJumpD(insn.op) || insn.op == LOP_JUMPX || (insn.op == LOP_LOADB && LUAU_INSN_C(insn.word));
-        };
         for (const auto& insn : code)
         {
             starts[insn.pc] = true;
-            if (hasTarget(insn))
+            if (hasJumpTarget(insn))
             {
                 int target = Luau::getJumpTarget(insn.word, insn.pc);
                 if (target < 0 || target >= proto->sizecode) fail(insn.pc, "jump target out of range");
                 leaders[target] = true;
             }
-            if ((hasTarget(insn) || insn.op == LOP_RETURN) && insn.pc + insn.length < size)
-                leaders[insn.pc + insn.length] = true;
+            if ((hasJumpTarget(insn) || insn.op == LOP_RETURN) && insn.pc + insn.length < size) leaders[insn.pc + insn.length] = true;
         }
-        constexpr uint32_t noBlock = UINT32_MAX;
-        std::vector<uint32_t> blockIds(size, noBlock);
+        blockIds.assign(size, noBlock);
         for (uint32_t pc = 0; pc < size; ++pc)
         {
             if (!leaders[pc]) continue;
@@ -305,207 +352,201 @@ struct FunctionLifter
             function.blocks.push_back({id, pc, size, {}});
             if (id) function.blocks[id - 1].endpc = pc;
         }
-        auto blockRef = [&](uint32_t pc) -> IRBlockRef {
-            if (pc >= size || blockIds[pc] == noBlock) fail(pc, "missing successor block");
-            return {blockIds[pc]};
-        };
+    }
 
-        std::vector<bool> fastcalls(size), tableCalls(size);
-        size_t blockIndex = 0;
-        for (const auto& insn : code)
+    IRBlockRef blockRef(uint32_t pc) const
+    {
+        if (pc >= uint32_t(proto->sizecode) || blockIds[pc] == noBlock) fail(pc, "missing successor block");
+        return {blockIds[pc]};
+    }
+
+    // Appends the IR for one bytecode instruction to `block`.
+    void translate(const Decoded& insn, IRBlock& block)
+    {
+        const auto size = uint32_t(proto->sizecode);
+        const auto [pc, length, op, word, aux, child] = insn;
+        unsigned a = LUAU_INSN_A(word), b = LUAU_INSN_B(word), c = LUAU_INSN_C(word);
+        int d = LUAU_INSN_D(word);
+        uint32_t next = pc + length;
+        auto emit = [&](IROp irOp, std::vector<IROperand> operands) -> IRInstruction& {
+            block.instructions.push_back({irOp, pc, std::move(operands)});
+            return block.instructions.back();
+        };
+        auto k = [&](int64_t index) { return value(constant(index)); };
+        auto target = [&] { return blockRef(uint32_t(Luau::getJumpTarget(word, pc))); };
+        // A conditional jump: to the target when `condition` holds, else to the next instruction.
+        auto branch = [&](IRCondition condition, std::vector<IROperand> operands) {
+            operands.insert(operands.begin(), condition);
+            operands.push_back(target());
+            operands.push_back(blockRef(next));
+            emit(IROp::BRANCH, std::move(operands));
+        };
+        static constexpr IROp arithmetic[] = {IROp::ADD, IROp::SUB, IROp::MUL, IROp::DIV, IROp::MOD, IROp::POW};
+        switch (op)
         {
-            while (insn.pc >= function.blocks[blockIndex].endpc) ++blockIndex;
-            IRBlock& block = function.blocks[blockIndex];
-            const auto [pc, length, op, word, aux, child] = insn;
-            unsigned a = LUAU_INSN_A(word), b = LUAU_INSN_B(word), c = LUAU_INSN_C(word);
-            int d = LUAU_INSN_D(word);
-            uint32_t next = pc + length;
-            auto emit = [&](IROp irOp, std::vector<IROperand> operands) -> IRInstruction& {
-                block.instructions.push_back({irOp, pc, std::move(operands)});
-                return block.instructions.back();
-            };
-            auto k = [&](int64_t index) { return value(constant(index)); };
-            auto target = [&] { return blockRef(uint32_t(Luau::getJumpTarget(word, pc))); };
-            auto branch = [&](IRCondition condition, std::vector<IROperand> operands) {
-                operands.insert(operands.begin(), condition);
-                operands.push_back(target());
-                operands.push_back(blockRef(next));
-                emit(IROp::BRANCH, std::move(operands));
-            };
-            static constexpr IROp arithmetic[] = {IROp::ADD, IROp::SUB, IROp::MUL, IROp::DIV, IROp::MOD, IROp::POW};
-            switch (op)
-            {
-            case LOP_NOP: case LOP_COVERAGE: case LOP_PREPVARARGS:
-                break;
-            // Execute the ordinary fallback, but retain its argument-before-
-            // callee evaluation order when reconstructing the call expression.
-            case LOP_FASTCALL: case LOP_FASTCALL1: case LOP_FASTCALL2:
-            case LOP_FASTCALL2K: case LOP_FASTCALL3: case LOP_FASTPCALL:
-                if (pc + 1 + c < size) fastcalls[pc + 1 + c] = true;
-                break;
-            case LOP_LOADNIL: emit(IROp::MOVE, {reg(a), IRConstantNil{}}); break;
-            case LOP_LOADB:
-                emit(IROp::MOVE, {reg(a), IRConstantBool{b != 0}});
-                if (c) emit(IROp::JUMP, {target()});
-                break;
-            case LOP_LOADN: emit(IROp::MOVE, {reg(a), IRConstantNumber{double(d)}}); break;
-            case LOP_LOADK: emit(IROp::MOVE, {reg(a), k(d)}); break;
-            case LOP_LOADKX: emit(IROp::MOVE, {reg(a), k(aux)}); break;
-            case LOP_MOVE: emit(IROp::MOVE, {reg(a), reg(b)}); break;
-            case LOP_GETGLOBAL: emit(IROp::GETGLOBAL, {reg(a), k(aux)}); break;
-            case LOP_SETGLOBAL: emit(IROp::SETGLOBAL, {k(aux), reg(a)}); break;
-            case LOP_GETUPVAL: emit(IROp::GETUPVAL, {reg(a), upval(b)}); break;
-            case LOP_SETUPVAL: emit(IROp::SETUPVAL, {upval(b), reg(a)}); break;
-            case LOP_CLOSEUPVALS: emit(IROp::CLOSEUPVALS, {reg(a)}); break;
-            case LOP_GETIMPORT:
-            {
-                unsigned count = aux >> 30;
-                if (!count) fail(pc, "empty import path");
-                auto& imported = emit(IROp::GETIMPORT, {reg(a)});
-                for (unsigned i = 0; i < count; ++i)
-                    imported.operands.push_back(k((aux >> (20 - 10 * i)) & 1023));
-                break;
-            }
-            case LOP_GETTABLE: emit(IROp::GETTABLE, {reg(a), reg(b), reg(c)}); break;
-            case LOP_SETTABLE: emit(IROp::SETTABLE, {reg(b), reg(c), reg(a)}); break;
-            case LOP_GETTABLEKS: case LOP_GETUDATAKS:
-                emit(IROp::GETTABLE, {reg(a), reg(b), k(op == LOP_GETUDATAKS ? aux & 0xffff : aux)}); break;
-            case LOP_SETTABLEKS: case LOP_SETUDATAKS:
-                emit(IROp::SETTABLE, {reg(b), k(op == LOP_SETUDATAKS ? aux & 0xffff : aux), reg(a)}); break;
-            case LOP_GETTABLEN: emit(IROp::GETTABLE, {reg(a), reg(b), IRConstantNumber{double(c + 1)}}); break;
-            case LOP_SETTABLEN: emit(IROp::SETTABLE, {reg(b), IRConstantNumber{double(c + 1)}, reg(a)}); break;
-            case LOP_NEWTABLE:
-                if (b > 32) fail(pc, "table capacity out of range");
-                emit(IROp::NEWTABLE, {reg(a), IRImmediate{b ? int64_t(1) << (b - 1) : 0}, IRImmediate{aux}});
-                break;
-            case LOP_DUPTABLE: emit(IROp::DUPTABLE, {reg(a), k(d)}); break;
-            case LOP_SETLIST: emit(IROp::SETLIST, {reg(a), IRImmediate{aux}, range(b, int(c) - 1)}); break;
-            case LOP_NEWCLOSURE: case LOP_DUPCLOSURE:
-            {
-                auto& closure = emit(op == LOP_NEWCLOSURE ? IROp::CLOSURE : IROp::DUPCLOSURE, {reg(a), IRFunctionRef{ids.at(child)}});
-                for (uint32_t i = 1; i < length; ++i)
-                {
-                    Instruction capture = proto->code[pc + i];
-                    auto kind = IRCapture::Kind(LUAU_INSN_A(capture));
-                    unsigned index = LUAU_INSN_B(capture);
-                    if (kind == IRCapture::Kind::UPVALUE) upval(index); else reg(index);
-                    closure.operands.push_back(IRCapture{kind, uint8_t(index)});
-                }
-                break;
-            }
-            case LOP_NAMECALL: case LOP_NAMECALLUDATA:
-                reg(a + 1);
-                emit(IROp::NAMECALL, {reg(a), reg(b), k(op == LOP_NAMECALLUDATA ? aux & 0xffff : aux)});
-                break;
-            case LOP_CALL: case LOP_CALLFB:
-            {
-                auto& call = emit(IROp::CALL, {range(a, int(c) - 1), reg(a), range(a + 1, int(b) - 1)});
-                call.argumentsBeforeCallee = fastcalls[pc];
-                call.tableCall = tableCalls[pc];
-                break;
-            }
-            case LOP_GETVARARGS: emit(IROp::VARARGS, {range(a, int(b) - 1)}); break;
-            case LOP_RETURN:
-                emit(IROp::RETURN, {range(a, int(b) - 1)}); break;
-            case LOP_JUMP: case LOP_JUMPBACK: case LOP_JUMPX:
-                emit(IROp::JUMP, {target()}); break;
-            case LOP_JUMPIF: case LOP_JUMPIFNOT:
-                branch(op == LOP_JUMPIF ? IRCondition::TRUTHY : IRCondition::FALSY, {reg(a)}); break;
-            case LOP_JUMPIFEQ: case LOP_JUMPIFLE: case LOP_JUMPIFLT:
-            case LOP_JUMPIFNOTEQ: case LOP_JUMPIFNOTLE: case LOP_JUMPIFNOTLT:
-            {
-                static constexpr IRCondition conditions[] = {IRCondition::EQ, IRCondition::LE, IRCondition::LT,
-                    IRCondition::NOT_EQ, IRCondition::NOT_LE, IRCondition::NOT_LT};
-                branch(conditions[op - LOP_JUMPIFEQ], {reg(a), reg(aux & 255)});
-                break;
-            }
-            case LOP_JUMPXEQKNIL: case LOP_JUMPXEQKB: case LOP_JUMPXEQKN: case LOP_JUMPXEQKS:
-            {
-                IROperand rhs = IRConstantNil{};
-                if (op == LOP_JUMPXEQKB) rhs = IRConstantBool{bool(aux & 1)};
-                else if (op != LOP_JUMPXEQKNIL) rhs = k(aux & 0xffffff);
-                branch(aux >> 31 ? IRCondition::NOT_EQ : IRCondition::EQ, {reg(a), std::move(rhs)});
-                break;
-            }
-            case LOP_ADD: case LOP_SUB: case LOP_MUL: case LOP_DIV: case LOP_MOD: case LOP_POW:
-                emit(arithmetic[op - LOP_ADD], {reg(a), reg(b), reg(c)}); break;
-            case LOP_ADDK: case LOP_SUBK: case LOP_MULK: case LOP_DIVK: case LOP_MODK: case LOP_POWK:
-                emit(arithmetic[op - LOP_ADDK], {reg(a), reg(b), k(c)}); break;
-            case LOP_SUBRK: case LOP_DIVRK:
-                emit(op == LOP_SUBRK ? IROp::SUB : IROp::DIV, {reg(a), k(b), reg(c)}); break;
-            case LOP_IDIV: emit(IROp::IDIV, {reg(a), reg(b), reg(c)}); break;
-            case LOP_IDIVK: emit(IROp::IDIV, {reg(a), reg(b), k(c)}); break;
-            case LOP_AND: case LOP_OR:
-                emit(op == LOP_AND ? IROp::AND : IROp::OR, {reg(a), reg(b), reg(c)}); break;
-            case LOP_ANDK: case LOP_ORK:
-                emit(op == LOP_ANDK ? IROp::AND : IROp::OR, {reg(a), reg(b), k(c)}); break;
-            case LOP_CONCAT: emit(IROp::CONCAT, {reg(a), range(b, int(c) - int(b) + 1)}); break;
-            case LOP_NOT: case LOP_MINUS: case LOP_LENGTH:
-            {
-                static constexpr IROp unary[] = {IROp::NOT, IROp::MINUS, IROp::LENGTH};
-                emit(unary[op - LOP_NOT], {reg(a), reg(b)});
-                break;
-            }
-            case LOP_FORNPREP: case LOP_FORNLOOP:
-                emit(op == LOP_FORNPREP ? IROp::FORNPREP : IROp::FORNLOOP, {reg(a), target(), blockRef(next)});
-                break;
-            case LOP_FORGPREP: case LOP_FORGPREP_NEXT: case LOP_FORGPREP_INEXT:
-                emit(IROp::FORGPREP, {reg(a), target()}); break;
-            case LOP_FORGLOOP:
-                emit(IROp::FORGLOOP, {reg(a), IRImmediate{aux & 255}, target(), blockRef(next)}); break;
-            case LOP_CMPPROTO: branch(IRCondition::PROTO_MISMATCH, {reg(a), IRImmediate{aux}}); break;
-            case LOP_NEWCLASS:
-            {
-                if (aux >= uint32_t(proto->sizek) || !ttisclass(&constant(aux)) || c > 1)
-                    fail(pc, "invalid experimental class shape");
-                const auto* cls = classvalue(&constant(aux));
-                IRClassShape shape{stringValue(cls->name), {}, cls->numberofprivatefields, c != 0};
-                for (uint32_t j = 0; j < cls->numberofinstancemembers - cls->numberofprivatefields; ++j)
-                    shape.publicFields.push_back(stringValue(cls->offsettomember[j]));
-                auto& ins = emit(IROp::NEWCLASS, {reg(a), std::move(shape)});
-                if (b != 255) ins.operands.push_back(reg(b));
-                break;
-            }
-            case LOP_NEWCLASSMEMBER:
-                if (b > LCMV_PRIVATE || (b == LCMV_PRIVATE && aux > 255)) fail(pc, "invalid class member");
-                emit(IROp::CLASSMEMBER, {reg(a), b == LCMV_PUBLIC ? k(aux) : IRPrivateMember{uint8_t(aux), true}, reg(c)});
-                break;
-            case LOP_CONSTRUCT:
-                if (aux >= proto->feedbackvecsize || proto->feedbackvec[aux].kind != FeedbackVectorSlotKind::CONSTRUCT)
-                    fail(pc, "missing constructor feedback");
-                emit(IROp::DUPTABLE, {reg(a), k(proto->feedbackvec[aux].construct.shape)});
-                break;
-            case LOP_FINCONSTRUCT: // The following CALL implements the ordinary constructor path.
-                if (next + c >= size || LUAU_INSN_OP(proto->code[next + c]) != LOP_CALL) fail(pc, "missing constructor call");
-                tableCalls[next + c] = true;
-                break;
-            case LOP_GETPRIVATEFIELD: case LOP_SETPRIVATEFIELD:
-            {
-                IRPrivateMember member{uint8_t(aux), bool(LUAU_INSN_AUX_STATIC(aux))};
-                if (op == LOP_SETPRIVATEFIELD)
-                    emit(IROp::SETPRIVATE, {reg(b), member, upval(c), reg(a)});
-                else
-                {
-                    bool namecall = LUAU_INSN_AUX_NAMECALL(aux);
-                    if (namecall) reg(a + 1);
-                    emit(namecall ? IROp::NAMECALLPRIVATE : IROp::GETPRIVATE, {reg(a), reg(b), member, upval(c)});
-                }
-                break;
-            }
-            case LOP_BREAK: case LOP_NATIVECALL: case LOP_CAPTURE: case LOP__COUNT:
-                fail(pc, "unexpected runtime opcode or standalone CAPTURE");
-            default:
-                fail(pc, "unsupported opcode " + std::to_string(op));
-            }
-            if (next == block.endpc && (block.instructions.empty() || !block.instructions.back().isTerminator()))
-            {
-                if (next == size) fail(pc, "function falls off the end");
-                emit(IROp::JUMP, {blockRef(next)});
-            }
+        case LOP_NOP: case LOP_COVERAGE: case LOP_PREPVARARGS:
+            break;
+        // Execute the ordinary fallback, but retain its argument-before-
+        // callee evaluation order when reconstructing the call expression.
+        case LOP_FASTCALL: case LOP_FASTCALL1: case LOP_FASTCALL2:
+        case LOP_FASTCALL2K: case LOP_FASTCALL3: case LOP_FASTPCALL:
+            if (pc + 1 + c < size) fastcalls[pc + 1 + c] = true;
+            break;
+        case LOP_LOADNIL: emit(IROp::MOVE, {reg(a), IRConstantNil{}}); break;
+        case LOP_LOADB:
+            emit(IROp::MOVE, {reg(a), IRConstantBool{b != 0}});
+            if (c) emit(IROp::JUMP, {target()});
+            break;
+        case LOP_LOADN: emit(IROp::MOVE, {reg(a), IRConstantNumber{double(d)}}); break;
+        case LOP_LOADK: emit(IROp::MOVE, {reg(a), k(d)}); break;
+        case LOP_LOADKX: emit(IROp::MOVE, {reg(a), k(aux)}); break;
+        case LOP_MOVE: emit(IROp::MOVE, {reg(a), reg(b)}); break;
+        case LOP_GETGLOBAL: emit(IROp::GETGLOBAL, {reg(a), k(aux)}); break;
+        case LOP_SETGLOBAL: emit(IROp::SETGLOBAL, {k(aux), reg(a)}); break;
+        case LOP_GETUPVAL: emit(IROp::GETUPVAL, {reg(a), upval(b)}); break;
+        case LOP_SETUPVAL: emit(IROp::SETUPVAL, {upval(b), reg(a)}); break;
+        case LOP_CLOSEUPVALS: emit(IROp::CLOSEUPVALS, {reg(a)}); break;
+        case LOP_GETIMPORT:
+        {
+            unsigned count = aux >> 30;
+            if (!count) fail(pc, "empty import path");
+            auto& imported = emit(IROp::GETIMPORT, {reg(a)});
+            for (unsigned i = 0; i < count; ++i)
+                imported.operands.push_back(k((aux >> (20 - 10 * i)) & 1023));
+            break;
         }
-        return std::move(function);
+        case LOP_GETTABLE: emit(IROp::GETTABLE, {reg(a), reg(b), reg(c)}); break;
+        case LOP_SETTABLE: emit(IROp::SETTABLE, {reg(b), reg(c), reg(a)}); break;
+        case LOP_GETTABLEKS: case LOP_GETUDATAKS:
+            emit(IROp::GETTABLE, {reg(a), reg(b), k(op == LOP_GETUDATAKS ? aux & 0xffff : aux)});
+            break;
+        case LOP_SETTABLEKS: case LOP_SETUDATAKS:
+            emit(IROp::SETTABLE, {reg(b), k(op == LOP_SETUDATAKS ? aux & 0xffff : aux), reg(a)});
+            break;
+        case LOP_GETTABLEN: emit(IROp::GETTABLE, {reg(a), reg(b), IRConstantNumber{double(c + 1)}}); break;
+        case LOP_SETTABLEN: emit(IROp::SETTABLE, {reg(b), IRConstantNumber{double(c + 1)}, reg(a)}); break;
+        case LOP_NEWTABLE:
+            if (b > 32) fail(pc, "table capacity out of range");
+            emit(IROp::NEWTABLE, {reg(a), IRImmediate{b ? int64_t(1) << (b - 1) : 0}, IRImmediate{aux}});
+            break;
+        case LOP_DUPTABLE: emit(IROp::DUPTABLE, {reg(a), k(d)}); break;
+        case LOP_SETLIST: emit(IROp::SETLIST, {reg(a), IRImmediate{aux}, range(b, int(c) - 1)}); break;
+        case LOP_NEWCLOSURE: case LOP_DUPCLOSURE:
+        {
+            auto& closure = emit(op == LOP_NEWCLOSURE ? IROp::CLOSURE : IROp::DUPCLOSURE, {reg(a), IRFunctionRef{ids.at(child)}});
+            for (uint32_t i = 1; i < length; ++i)
+            {
+                Instruction capture = proto->code[pc + i];
+                auto kind = IRCapture::Kind(LUAU_INSN_A(capture));
+                unsigned index = LUAU_INSN_B(capture);
+                if (kind == IRCapture::Kind::UPVALUE) upval(index);
+                else reg(index);
+                closure.operands.push_back(IRCapture{kind, uint8_t(index)});
+            }
+            break;
+        }
+        case LOP_NAMECALL: case LOP_NAMECALLUDATA:
+            reg(a + 1);
+            emit(IROp::NAMECALL, {reg(a), reg(b), k(op == LOP_NAMECALLUDATA ? aux & 0xffff : aux)});
+            break;
+        case LOP_CALL: case LOP_CALLFB:
+        {
+            auto& call = emit(IROp::CALL, {range(a, int(c) - 1), reg(a), range(a + 1, int(b) - 1)});
+            call.argumentsBeforeCallee = fastcalls[pc];
+            call.tableCall = tableCalls[pc];
+            break;
+        }
+        case LOP_GETVARARGS: emit(IROp::VARARGS, {range(a, int(b) - 1)}); break;
+        case LOP_RETURN: emit(IROp::RETURN, {range(a, int(b) - 1)}); break;
+        case LOP_JUMP: case LOP_JUMPBACK: case LOP_JUMPX: emit(IROp::JUMP, {target()}); break;
+        case LOP_JUMPIF: case LOP_JUMPIFNOT:
+            branch(op == LOP_JUMPIF ? IRCondition::TRUTHY : IRCondition::FALSY, {reg(a)});
+            break;
+        case LOP_JUMPIFEQ: case LOP_JUMPIFLE: case LOP_JUMPIFLT:
+        case LOP_JUMPIFNOTEQ: case LOP_JUMPIFNOTLE: case LOP_JUMPIFNOTLT:
+        {
+            static constexpr IRCondition conditions[] = {IRCondition::EQ, IRCondition::LE, IRCondition::LT,
+                IRCondition::NOT_EQ, IRCondition::NOT_LE, IRCondition::NOT_LT};
+            branch(conditions[op - LOP_JUMPIFEQ], {reg(a), reg(aux & 255)});
+            break;
+        }
+        case LOP_JUMPXEQKNIL: case LOP_JUMPXEQKB: case LOP_JUMPXEQKN: case LOP_JUMPXEQKS:
+        {
+            IROperand rhs = IRConstantNil{};
+            if (op == LOP_JUMPXEQKB) rhs = IRConstantBool{bool(aux & 1)};
+            else if (op != LOP_JUMPXEQKNIL) rhs = k(aux & 0xffffff);
+            branch(aux >> 31 ? IRCondition::NOT_EQ : IRCondition::EQ, {reg(a), std::move(rhs)});
+            break;
+        }
+        case LOP_ADD: case LOP_SUB: case LOP_MUL: case LOP_DIV: case LOP_MOD: case LOP_POW:
+            emit(arithmetic[op - LOP_ADD], {reg(a), reg(b), reg(c)});
+            break;
+        case LOP_ADDK: case LOP_SUBK: case LOP_MULK: case LOP_DIVK: case LOP_MODK: case LOP_POWK:
+            emit(arithmetic[op - LOP_ADDK], {reg(a), reg(b), k(c)});
+            break;
+        case LOP_SUBRK: case LOP_DIVRK: emit(op == LOP_SUBRK ? IROp::SUB : IROp::DIV, {reg(a), k(b), reg(c)}); break;
+        case LOP_IDIV: emit(IROp::IDIV, {reg(a), reg(b), reg(c)}); break;
+        case LOP_IDIVK: emit(IROp::IDIV, {reg(a), reg(b), k(c)}); break;
+        case LOP_AND: case LOP_OR: emit(op == LOP_AND ? IROp::AND : IROp::OR, {reg(a), reg(b), reg(c)}); break;
+        case LOP_ANDK: case LOP_ORK: emit(op == LOP_ANDK ? IROp::AND : IROp::OR, {reg(a), reg(b), k(c)}); break;
+        case LOP_CONCAT: emit(IROp::CONCAT, {reg(a), range(b, int(c) - int(b) + 1)}); break;
+        case LOP_NOT: case LOP_MINUS: case LOP_LENGTH:
+        {
+            static constexpr IROp unary[] = {IROp::NOT, IROp::MINUS, IROp::LENGTH};
+            emit(unary[op - LOP_NOT], {reg(a), reg(b)});
+            break;
+        }
+        case LOP_FORNPREP: case LOP_FORNLOOP:
+            emit(op == LOP_FORNPREP ? IROp::FORNPREP : IROp::FORNLOOP, {reg(a), target(), blockRef(next)});
+            break;
+        case LOP_FORGPREP: case LOP_FORGPREP_NEXT: case LOP_FORGPREP_INEXT: emit(IROp::FORGPREP, {reg(a), target()}); break;
+        case LOP_FORGLOOP: emit(IROp::FORGLOOP, {reg(a), IRImmediate{aux & 255}, target(), blockRef(next)}); break;
+        case LOP_CMPPROTO: branch(IRCondition::PROTO_MISMATCH, {reg(a), IRImmediate{aux}}); break;
+        case LOP_NEWCLASS:
+        {
+            if (aux >= uint32_t(proto->sizek) || !ttisclass(&constant(aux)) || c > 1) fail(pc, "invalid experimental class shape");
+            const auto* cls = classvalue(&constant(aux));
+            IRClassShape shape{stringValue(cls->name), {}, cls->numberofprivatefields, c != 0};
+            for (uint32_t j = 0; j < cls->numberofinstancemembers - cls->numberofprivatefields; ++j)
+                shape.publicFields.push_back(stringValue(cls->offsettomember[j]));
+            auto& ins = emit(IROp::NEWCLASS, {reg(a), std::move(shape)});
+            if (b != 255) ins.operands.push_back(reg(b));
+            break;
+        }
+        case LOP_NEWCLASSMEMBER:
+            if (b > LCMV_PRIVATE || (b == LCMV_PRIVATE && aux > 255)) fail(pc, "invalid class member");
+            emit(IROp::CLASSMEMBER, {reg(a), b == LCMV_PUBLIC ? k(aux) : IRPrivateMember{uint8_t(aux), true}, reg(c)});
+            break;
+        case LOP_CONSTRUCT:
+            if (aux >= proto->feedbackvecsize || proto->feedbackvec[aux].kind != FeedbackVectorSlotKind::CONSTRUCT)
+                fail(pc, "missing constructor feedback");
+            emit(IROp::DUPTABLE, {reg(a), k(proto->feedbackvec[aux].construct.shape)});
+            break;
+        case LOP_FINCONSTRUCT: // The following CALL implements the ordinary constructor path.
+            if (next + c >= size || LUAU_INSN_OP(proto->code[next + c]) != LOP_CALL) fail(pc, "missing constructor call");
+            tableCalls[next + c] = true;
+            break;
+        case LOP_GETPRIVATEFIELD: case LOP_SETPRIVATEFIELD:
+        {
+            IRPrivateMember member{uint8_t(aux), bool(LUAU_INSN_AUX_STATIC(aux))};
+            if (op == LOP_SETPRIVATEFIELD)
+                emit(IROp::SETPRIVATE, {reg(b), member, upval(c), reg(a)});
+            else
+            {
+                bool namecall = LUAU_INSN_AUX_NAMECALL(aux);
+                if (namecall) reg(a + 1);
+                emit(namecall ? IROp::NAMECALLPRIVATE : IROp::GETPRIVATE, {reg(a), reg(b), member, upval(c)});
+            }
+            break;
+        }
+        case LOP_BREAK: case LOP_NATIVECALL: case LOP_CAPTURE: case LOP__COUNT:
+            fail(pc, "unexpected runtime opcode or standalone CAPTURE");
+        default:
+            fail(pc, "unsupported opcode " + std::to_string(op));
+        }
     }
 };
+
 } // namespace
 
 bool IRInstruction::isTerminator() const
@@ -545,6 +586,8 @@ IRContext lift(std::string_view bytecode, bool recoverFunctions)
     if (!ttisfunction(loaded) || clvalue(loaded)->isC)
         throw std::runtime_error("expected a Luau closure");
 
+    // Functions are numbered breadth-first from the entry, through child
+    // functions and function constants.
     FunctionIds ids;
     std::vector<const Proto*> protos;
     auto add = [&](const Proto* proto) {
@@ -572,12 +615,7 @@ IRContext lift(std::string_view bytecode, bool recoverFunctions)
             if (!recoverFunctions) throw;
             // Keep the function's interface so that callers and closures still
             // reconstruct; its body becomes a single empty return.
-            IRFunction stub{};
-            stub.id = ids.at(proto);
-            if (proto->debugname) stub.debugname = stringValue(proto->debugname);
-            stub.maxstacksize = proto->maxstacksize;
-            stub.upvalueCount = proto->nups;
-            stub.isVararg = proto->is_vararg != 0;
+            IRFunction stub = interfaceOf(proto, ids.at(proto));
             stub.error = error.what();
             for (unsigned i = 0; i < proto->numparams && i < proto->maxstacksize; ++i)
                 stub.parameters.push_back({{uint8_t(i)}, std::nullopt});

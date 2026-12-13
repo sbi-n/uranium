@@ -37,6 +37,13 @@ add_library(uranium_decompiler
         src/decompiler/cfg.cpp
         src/decompiler/ssa.cpp
         src/decompiler/ast.cpp
+        src/decompiler/ast/nodes.cpp
+        src/decompiler/ast/builder.cpp
+        src/decompiler/ast/structured.cpp
+        src/decompiler/ast/state_machine.cpp
+        src/decompiler/ast/simplify.cpp
+        src/decompiler/ast/declarations.cpp
+        src/decompiler/ast/printer.cpp
         src/decompiler/decompiler.cpp
 )
 target_link_libraries(uranium_decompiler PUBLIC uranium_ir PRIVATE Luau.Compiler)
