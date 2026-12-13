@@ -23,6 +23,9 @@ std::string evaluate(const std::string& source, const Luau::CompileOptions& opti
     std::unique_ptr<lua_State, decltype(&lua_close)> state(luaL_newstate(), lua_close);
     auto L = state.get();
     luaL_openlibs(L);
+    // As Luau's conformance runner does, for tests of values that become unreachable.
+    lua_pushcfunction(L, [](lua_State* L) { lua_gc(L, LUA_GCCOLLECT, 0); return 0; }, "collectgarbage");
+    lua_setglobal(L, "collectgarbage");
     unsigned interrupts = 0;
     lua_callbacks(L)->userdata = &interrupts;
     lua_callbacks(L)->interrupt = [](lua_State* L, int gc) {
@@ -527,6 +530,13 @@ void singleUseCallAndStoreValues()
             })
             {
                 auto output = decompile(Luau::compile(source, options));
+                // With debug info, `callback` is the function's name, which `target.value = function` would drop.
+                if (debug > 0 && std::string_view(source).starts_with("local function callback"))
+                {
+                    check(output.find("const function callback(") != std::string::npos && output.find("target.value = callback") != std::string::npos,
+                        "a named function stored under another name keeps its declaration:\n" + output);
+                    continue;
+                }
                 check(output.find("local ") == std::string::npos && output.find("const ") == std::string::npos,
                     "single-use call and table operands should inline (opt=" + std::to_string(optimization) + "):\n" + output);
             }
@@ -571,9 +581,20 @@ void callbackInlining()
         {
             Luau::CompileOptions options; options.optimizationLevel = optimization; options.debugLevel = debug;
             auto output = decompile(Luau::compile(source, options));
-            check(output.find("local function ") == std::string::npos && output.find("const function ") == std::string::npos, "single-use callback declarations should disappear:\n" + output);
-            check(output.find("pcall(function(") != std::string::npos, "pcall callback should be embedded");
-            check(output.find("task.spawn(function()") != std::string::npos, "spawn callback should be embedded");
+            if (debug == 0)
+            {
+                // Without debug info functions have no names, so single-use callbacks move into their calls.
+                check(output.find("local function ") == std::string::npos && output.find("const function ") == std::string::npos, "single-use callback declarations should disappear:\n" + output);
+                check(output.find("pcall(function(") != std::string::npos, "pcall callback should be embedded");
+            }
+            else
+            {
+                // A named function keeps its declaration: an argument would make it anonymous.
+                check(output.find("function protected(") != std::string::npos && output.find("pcall(protected, 2, \"tail\")") != std::string::npos,
+                    "named callbacks must keep their names:\n" + output);
+                check(output.find("function scheduled(") != std::string::npos, "named callbacks must keep their names:\n" + output);
+            }
+            check(output.find("task.spawn(function()") != std::string::npos, "anonymous spawn callback should be embedded:\n" + output);
             const char* task = "task={spawn=function(callback,...) return callback(...) end} ";
             check(evaluate(task + output) == evaluate(std::string(task) + source), "inline callbacks must preserve captures and results");
         }
@@ -605,7 +626,8 @@ void inliningAndDebugNames()
     check(output.find("local v") == std::string::npos && output.find("const v") == std::string::npos, "single-use operands should not leave temporary declarations:\n" + output);
     check(output.find("p1[p2.key] = p2.value") != std::string::npos, "table keys and values should be substituted");
     check(output.find("p1.amount = math.abs(-2)") != std::string::npos, "table stores should accept inline calls");
-    check(output.find("print(function()") != std::string::npos, "callee and its single-use callback should inline");
+    check(output.find("print(callback)") != std::string::npos && output.find("const function callback(") != std::string::npos,
+        "a named callback keeps its declaration and name:\n" + output);
     check(output.find("const function fill(") != std::string::npos, "function should retain its debugname");
 
     auto branch = decompile(Luau::compile(R"(local function choose(value,condition)
@@ -625,8 +647,11 @@ void inliningAndDebugNames()
     auto ir = lift(Luau::compile(collisionSource, options));
     for (auto& fn : ir.functions) if (fn.id) fn.debugname = "math";
     auto collision = printAST(buildAST(buildSSA(buildCFG(std::move(ir)))));
-    check(collision.find("const function _math(") != std::string::npos && collision.find("const function _math2(") != std::string::npos,
-        "debugnames must avoid global and local name collisions");
+    // The locals can't be named `math` (the global is used), so a one-field
+    // constructor keeps the functions' names.
+    check(collision.find("const _math = ({math = function(") != std::string::npos &&
+        collision.find("const _math2 = ({math = function(") != std::string::npos,
+        "debugnames must avoid global and local name collisions, and keep the function names:\n" + collision);
     check(evaluate(collision) == evaluate(collisionSource), "name collisions must not change global lookup or captured calls");
 
     for (const char* invalid : {"end", "a.b", "two words", ""})
@@ -634,7 +659,7 @@ void inliningAndDebugNames()
         auto invalidIR = lift(Luau::compile("local function named(n) return n+1 end return named(2)", options));
         invalidIR.functions.at(1).debugname = invalid;
         auto fallback = printAST(buildAST(buildSSA(buildCFG(std::move(invalidIR)))));
-        check(fallback.find("const function v1(") != std::string::npos, "invalid debugnames need a valid generated name");
+        check(fallback.find("const v1 = function(") != std::string::npos, "invalid debugnames need a valid generated name:\n" + fallback);
         check(evaluate(fallback) == evaluate("return 3"), "invalid debugname fallback must compile and execute");
     }
 }
@@ -755,6 +780,82 @@ void controlFlowShapes()
 
 // The register-level state machine must preserve semantics for any function,
 // including captured registers that are closed per loop iteration.
+// Function names, as debug.info and tracebacks see them, and sorted by name.
+std::string functionNames(const std::string& bytecode)
+{
+    std::vector<std::string> names;
+    for (const auto& fn : lift(bytecode).functions)
+        if (fn.id) names.push_back(fn.debugname.value_or("<anonymous>"));
+    std::sort(names.begin(), names.end());
+    std::string out;
+    for (const auto& name : names) out += name + " ";
+    return out;
+}
+
+void fidelity()
+{
+    // Only `local function n`, `function a.b.n` and `{n = function}` name a
+    // function, and with debug info the names are observable.
+    const char* names = R"(local M = {}
+        function M.dotted() return debug.info(1, "n") end
+        function M:method() return debug.info(1, "n") end
+        M.anonymous = function() return debug.info(1, "n") end
+        function globalFunction() return debug.info(1, "n") end
+        assignedGlobal = function() return debug.info(1, "n") end
+        local function named() return debug.info(1, "n") end
+        local unnamed = function() return debug.info(1, "n") end
+        local t = {field = function() return debug.info(1, "n") end, ["bracket"] = function() return debug.info(1, "n") end}
+        local function impl() return 1 end
+        local first = impl()
+        local function impl() return 2 end
+        local function call(f) return f() end
+        local Knit = {Create = function(x) return x end}
+        local controller = Knit.Create({})
+        function controller.Init() return debug.info(1, "n") end
+        return M.dotted(), M:method(), M.anonymous(), globalFunction(), assignedGlobal(), named(), unnamed(), t.field(),
+            t.bracket(), first + impl(), call(named), call(function() return debug.info(1, "n") end), controller.Init())";
+    ASTOptions forced; forced.allStateMachines = true;
+    for (int optimization : {0, 1, 2})
+        for (int debug : {0, 1, 2})
+        {
+            Luau::CompileOptions options; options.optimizationLevel = optimization; options.debugLevel = debug;
+            auto bytecode = Luau::compile(names, options);
+            const auto expected = evaluate(names, options);
+            const auto tag = " (opt=" + std::to_string(optimization) + ", debug=" + std::to_string(debug) + ")";
+            for (bool machine : {false, true})
+            {
+                auto output = machine ? printAST(buildAST(buildSSA(buildCFG(lift(bytecode))), forced)) : decompile(bytecode);
+                check(evaluate(output, options) == expected, "function names must survive" + tag + ":\n" + output);
+                if (debug > 0)
+                    check(functionNames(Luau::compile(output, options)) == functionNames(bytecode), "function names must match" + tag + ":\n" + output);
+                if (debug > 0 && !machine)
+                    check(output.find("function globalFunction()") != std::string::npos && output.find("assignedGlobal = function()") != std::string::npos,
+                        "named stores should be function statements" + tag + ":\n" + output);
+                // Local names need full debug info; at O2 the compiler inlines Knit.Create.
+                if (debug == 2 && optimization < 2 && !machine)
+                    check(output.find("function controller.Init()") != std::string::npos,
+                        "named stores should be function statements" + tag + ":\n" + output);
+            }
+        }
+
+    // `x = nil` releases the value; a weak table observes it.
+    const char* release = R"(local cache = setmetatable({}, {__mode = "v"})
+        local x, y = {}, {}
+        cache[1], cache[2] = x, y
+        local before = #cache
+        x, y = nil
+        collectgarbage()
+        local count = 0 for _ in cache do count += 1 end
+        return before, count)";
+    for (int optimization : {0, 1, 2})
+        for (int debug : {0, 2})
+        {
+            Luau::CompileOptions options; options.optimizationLevel = optimization; options.debugLevel = debug;
+            auto output = decompile(Luau::compile(release, options));
+            check(evaluate(output, options) == evaluate(release, options), "released values must stay released:\n" + output);
+        }
+}
+
 void stateMachines()
 {
     const char* sources[] = {
@@ -775,6 +876,11 @@ void stateMachines()
         local function bump() x += 1 return x end
         for i = 10, 1, -3 do log ..= i .. (if i % 2 == 0 then "e" else "o") if i < 3 then break end end
         return log, bump(), bump(), x, `{x}:{log}`)",
+        // The constructor's key and value registers are reused before its list item is stored.
+        R"(local log = "" local function s(v) log ..= tostring(v) .. "," return v end
+        local n = 2 local function bump() n += 1 end
+        local t = {[s(1)] = n ^ 2, (tonumber(s("x")) or 2)}
+        bump() return log, t[1], t[2], n)",
     };
     ASTOptions options; options.allStateMachines = true;
     for (const char* source : sources)
@@ -924,7 +1030,7 @@ int main(int argc, char** argv)
             return 0;
         }
         roundTrips(); branchRecovery(); stagesAndNames(); inliningAndDebugNames(); callbackInlining(); argumentAliases(); singleUseCallAndStoreValues();
-        modernSyntax(); largeInputs(); controlFlowShapes(); stateMachines(); compilerLimits(); readableOutput();
+        modernSyntax(); largeInputs(); controlFlowShapes(); stateMachines(); compilerLimits(); readableOutput(); fidelity();
     }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

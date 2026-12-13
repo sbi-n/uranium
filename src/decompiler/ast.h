@@ -64,6 +64,10 @@ struct ASTStatement
     };
     std::shared_ptr<Class> classInfo;
     int64_t firstIndex = 1; // SETLIST: table index of the first value.
+    // ASSIGN `x = nil` where the program cleared the register holding x's
+    // value, which releases the value (weak tables observe it). Removed when x
+    // itself is folded away.
+    bool release = false;
 };
 using ASTBlock = std::vector<ASTStatement>;
 
@@ -80,6 +84,10 @@ struct ASTFunction
     std::vector<ASTSymbolId> parameters;
     bool isVararg;
     bool native = false; // Printed with the @native attribute.
+    // The name the bytecode gives the function (debug.info, tracebacks). Only
+    // `local function n`, `function a.b.n` and a `{n = function}` field name a
+    // function, so the printer uses those forms exactly for named functions.
+    std::optional<std::string> debugname;
     ASTBlock body;
 };
 
@@ -88,6 +96,7 @@ struct ASTContext
     std::vector<ASTSymbol> symbols;
     std::shared_ptr<ASTFunction> entry;
     bool nativeModule = false; // Printed as the --!native hot comment.
+    bool functionNames = false; // The bytecode has debug info, so function names are observable.
 };
 
 struct ASTOptions

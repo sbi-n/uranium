@@ -603,6 +603,7 @@ IRContext lift(std::string_view bytecode, bool recoverFunctions)
     }
     IRContext context;
     context.nativeModule = protos[0]->flags & LPF_NATIVE_MODULE;
+    context.debugInfo = protos[0]->lineinfo != nullptr;
     context.functions.reserve(protos.size());
     for (const Proto* proto : protos)
     {

@@ -112,8 +112,11 @@ struct FunctionBuilder
     // One scope per copy, innermost last; nested copies see outer copies' values.
     std::vector<std::unordered_map<SSAValueId, ASTSymbolId>> copies;
 
+    std::vector<uint32_t> useCounts; // Reads of each SSA value, phi inputs included.
+
     void initializeBindings();
     void captureGroups();
+    std::optional<ASTSymbolId> releasedBinding(uint32_t b, uint32_t i);
     ASTSymbolId binding(SSAValueId value);
     ASTSymbolId definitionBinding(SSAValueId value); // A fresh symbol per shared-tail copy where possible.
 

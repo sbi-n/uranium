@@ -161,15 +161,22 @@ struct Printer
     std::unordered_set<std::string> globalNames{"getfenv"};
     // Local names visible at the current point. Lexical scopes restore it by
     // undoing their own declarations (`scopeLog`) rather than copying it.
-    std::unordered_set<std::string> usedNames;
+    // Counts, because a declaration can shadow a visible local of its name.
+    std::unordered_map<std::string, unsigned> usedNames;
     std::vector<std::string> scopeLog;
+    // The statement being printed: a new local's scope is the rest of its
+    // block (and, in a repeat body, the until condition).
+    const ASTBlock* currentBlock = nullptr;
+    size_t currentIndex = 0;
+    ASTExpr currentTrailing, pendingTrailing;
     uint32_t variables = 0, parameters = 0, tables = 0, numbers = 0; // Generic name counters.
 
     bool taken(const std::string& text) const { return usedNames.count(text) || globalNames.count(text) || classNames.count(text); }
     size_t openScope() const { return scopeLog.size(); }
     void closeScope(size_t mark)
     {
-        for (; scopeLog.size() > mark; scopeLog.pop_back()) usedNames.erase(scopeLog.back());
+        for (; scopeLog.size() > mark; scopeLog.pop_back())
+            if (auto it = usedNames.find(scopeLog.back()); it != usedNames.end() && --it->second == 0) usedNames.erase(it);
     }
 
     std::string stringName(const ASTExpr& e)
@@ -278,9 +285,30 @@ struct Printer
         if (it != names.end()) return it->second;
         if (!declaration) throw std::runtime_error("AST printer: symbol used before its declaration");
         std::string text = chooseName(id);
-        usedNames.insert(text);
+        ++usedNames[text];
         scopeLog.push_back(text);
         return names.emplace(id, std::move(text)).first->second;
+    }
+
+    // A `local function` keeps its name (and so the function's) by shadowing a
+    // visible local of that name, when the rest of its scope doesn't use that
+    // local, as repeated `local function f` declarations do.
+    bool canShadow(ASTSymbolId id, const std::string& text) const
+    {
+        if (!ast.functionNames || !currentBlock || currentIndex >= currentBlock->size()) return false;
+        const auto& s = (*currentBlock)[currentIndex];
+        if (s.kind != SK::LOCAL || s.lhs.size() != 1 || !isSymbol(s.lhs[0], id) || s.rhs.size() != 1 ||
+            s.rhs[0]->kind != EK::FUNCTION || s.rhs[0]->function->debugname != text || globalNames.count(text) ||
+            classNames.count(text))
+            return false;
+        for (const auto& [other, otherName] : names)
+        {
+            if (other == id || otherName != text) continue;
+            for (size_t i = currentIndex; i < currentBlock->size(); ++i)
+                if (refersTo((*currentBlock)[i], other)) return false;
+            if (refersTo(currentTrailing, other)) return false;
+        }
+        return true;
     }
 
     std::string chooseName(ASTSymbolId id)
@@ -291,6 +319,7 @@ struct Printer
         {
             std::string base = safeName(std::move(text), id);
             text = base;
+            if (usedNames.count(text) && canShadow(id, text)) return text;
             std::string separator = base.back() >= '0' && base.back() <= '9' ? "_" : "";
             for (unsigned suffix = 2; usedNames.count(text) || globalNames.count(text) ||
                  (text != base && (preferredNames.count(text) || classNames.count(text)));
@@ -423,13 +452,26 @@ struct Printer
             expression(e->children[2], depth);
             break;
         case EK::FUNCTION:
-            if (e->function->native) out << "@native ";
-            out << "function";
-            functionBody(*e->function, depth);
+        {
+            // Here the syntax doesn't name the function; a one-field
+            // constructor keeps its name: `({name = function() end}).name`.
+            const auto& fn = *e->function;
+            const bool named = ast.functionNames && fn.debugname && identifier(*fn.debugname);
+            if (named) out << "({" << *fn.debugname << " = ";
+            anonymousFunction(fn, depth);
+            if (named) out << "})." << *fn.debugname;
             break;
+        }
         case EK::TABLE: table(*e, depth); break;
         }
         if (parens) out << ')';
+    }
+
+    void anonymousFunction(const ASTFunction& fn, unsigned depth)
+    {
+        if (fn.native) out << "@native ";
+        out << "function";
+        functionBody(fn, depth);
     }
 
     void table(const ASTExpression& e, unsigned depth)
@@ -447,7 +489,16 @@ struct Printer
             const auto& field = e.fields[i];
             if (field.key)
             {
-                if (auto key = literalValue<std::string>(field.key); key && identifier(*key)) out << *key;
+                // `name = function` names the function `name`.
+                auto key = literalValue<std::string>(field.key);
+                if (key && identifier(*key) && field.value->kind == EK::FUNCTION && keepsFunctionName(ast, field.value, *key))
+                {
+                    out << *key << " = ";
+                    anonymousFunction(*field.value->function, fieldDepth);
+                    if (multiline) out << ",\n";
+                    continue;
+                }
+                if (key && identifier(*key) && field.value->kind != EK::FUNCTION) out << *key;
                 else
                 {
                     out << '[';
@@ -507,11 +558,12 @@ struct Printer
 
     // ---- Functions ----
 
-    void parameterList(const ASTFunction& fn)
+    // `first`: parameters before it are implicit (a method's `self`).
+    void parameterList(const ASTFunction& fn, size_t first = 0)
     {
         out << '(';
-        for (size_t i = 0; i < fn.parameters.size(); ++i) out << (i ? ", " : "") << name(fn.parameters[i], true);
-        if (fn.isVararg) out << (fn.parameters.empty() ? "..." : ", ...");
+        for (size_t i = first; i < fn.parameters.size(); ++i) out << (i > first ? ", " : "") << name(fn.parameters[i], true);
+        if (fn.isVararg) out << (fn.parameters.size() == first ? "..." : ", ...");
         out << ')';
     }
 
@@ -525,7 +577,9 @@ struct Printer
         out << "-- uranium: control flow recovered as a state machine (" << reason << ")\n";
     }
 
-    void functionBody(const ASTFunction& fn, unsigned depth)
+    // `member`: the body of a function statement `function t.member`, which
+    // is printed `function t:member` when its first parameter is named self.
+    void functionBody(const ASTFunction& fn, unsigned depth, const std::string* member = nullptr)
     {
         size_t begin = size_t(out.tellp());
         // A function body starts a fresh scope that only avoids the outer names it uses.
@@ -536,7 +590,7 @@ struct Printer
         captures = [&](const ASTExpr& e) {
             if (!e) return;
             if (e->kind == EK::SYMBOL && ast.symbols[e->symbol].owner != fn.id)
-                if (auto it = names.find(e->symbol); it != names.end()) usedNames.insert(it->second);
+                if (auto it = names.find(e->symbol); it != names.end()) usedNames.try_emplace(it->second, 1);
             for (const auto& child : e->children) captures(child);
             for (const auto& field : e->fields)
             {
@@ -556,7 +610,13 @@ struct Printer
             }
         };
         scan(fn.body);
-        parameterList(fn);
+        size_t first = 0;
+        if (member)
+        {
+            first = !fn.parameters.empty() && name(fn.parameters[0], true) == "self" ? 1 : 0;
+            out << (first ? ':' : '.') << *member;
+        }
+        parameterList(fn, first);
         out << '\n';
         note(fn, depth + 1);
         block(fn.body, depth + 1);
@@ -568,6 +628,34 @@ struct Printer
     }
 
     // ---- Statements ----
+
+    static bool refersTo(const ASTExpr& e, ASTSymbolId id)
+    {
+        if (!e) return false;
+        if (e->kind == EK::SYMBOL && e->symbol == id) return true;
+        for (const auto& child : e->children)
+            if (refersTo(child, id)) return true;
+        for (const auto& field : e->fields)
+            if (refersTo(field.key, id) || refersTo(field.value, id)) return true;
+        return e->function && refersTo(e->function->body, id);
+    }
+
+    static bool refersTo(const ASTStatement& s, ASTSymbolId id)
+    {
+        if (std::find(s.names.begin(), s.names.end(), id) != s.names.end()) return true;
+        for (const auto& e : s.lhs)
+            if (refersTo(e, id)) return true;
+        for (const auto& e : s.rhs)
+            if (refersTo(e, id)) return true;
+        return refersTo(s.condition, id) || refersTo(s.body, id) || refersTo(s.alternative, id);
+    }
+
+    static bool refersTo(const ASTBlock& body, ASTSymbolId id)
+    {
+        for (const auto& s : body)
+            if (refersTo(s, id)) return true;
+        return false;
+    }
 
     void branch(const ASTStatement& s, unsigned depth, bool elseif = false)
     {
@@ -663,12 +751,57 @@ struct Printer
             for (auto& lhs : s.lhs) name(lhs->symbol, true);
         if (s.kind == SK::LOCAL && s.lhs.size() == 1 && s.rhs.size() == 1 && s.rhs[0]->kind == EK::FUNCTION)
         {
-            if (s.rhs[0]->function->native) out << "@native ";
-            out << (constant ? "const function " : "local function ") << name(s.lhs[0]->symbol);
-            functionBody(*s.rhs[0]->function, depth);
+            const auto& local = name(s.lhs[0]->symbol);
+            if (keepsFunctionName(ast, s.rhs[0], local))
+            {
+                if (s.rhs[0]->function->native) out << "@native ";
+                out << (constant ? "const function " : "local function ") << local;
+                functionBody(*s.rhs[0]->function, depth);
+                out << '\n';
+                return;
+            }
+            // `local function` would name the function. A body that uses the
+            // local needs it declared first, as the function did.
+            if (refersTo(s.rhs[0]->function->body, s.lhs[0]->symbol))
+            {
+                out << "local " << local << '\n';
+                indent(depth);
+                out << local << " = ";
+                expression(s.rhs[0], depth);
+                out << '\n';
+                return;
+            }
+        }
+        // `function x()` also assigns a local x in scope.
+        if (s.kind == SK::ASSIGN && s.lhs.size() == 1 && s.rhs.size() == 1 && s.rhs[0]->kind == EK::FUNCTION &&
+            s.lhs[0]->kind == EK::SYMBOL && ast.functionNames && keepsFunctionName(ast, s.rhs[0], name(s.lhs[0]->symbol)))
+        {
+            const auto& fn = *s.rhs[0]->function;
+            if (fn.native) out << "@native ";
+            out << "function " << name(s.lhs[0]->symbol);
+            functionBody(fn, depth);
             out << '\n';
             return;
         }
+        if (s.kind == SK::ASSIGN && s.lhs.size() == 1 && s.rhs.size() == 1 && s.rhs[0]->kind == EK::FUNCTION)
+            if (auto statementName = functionStatementName(s.lhs[0]); statementName && keepsFunctionName(ast, s.rhs[0], statementName))
+            {
+                const auto& fn = *s.rhs[0]->function;
+                if (fn.native) out << "@native ";
+                out << "function ";
+                if (s.lhs[0]->kind == EK::GLOBAL)
+                {
+                    out << s.lhs[0]->name;
+                    functionBody(fn, depth);
+                }
+                else
+                {
+                    expression(s.lhs[0]->children[0], depth);
+                    functionBody(fn, depth, &s.lhs[0]->name);
+                }
+                out << '\n';
+                return;
+            }
         if (s.kind == SK::LOCAL) out << (constant ? "const " : "local ");
         else if (separate && !s.lhs.empty() && startsWithParen(s.lhs[0])) out << ';';
         if (auto op = compoundOperator(s))
@@ -698,9 +831,16 @@ struct Printer
     void block(const ASTBlock& statements, unsigned depth)
     {
         bool first = true, previousFunction = false;
-        for (const auto& s : statements)
+        const auto trailing = std::exchange(pendingTrailing, nullptr);
+        for (size_t index = 0; index < statements.size(); ++index)
         {
-            bool function = s.kind == SK::LOCAL && s.lhs.size() == 1 && s.rhs.size() == 1 && s.rhs[0]->kind == EK::FUNCTION;
+            const auto& s = statements[index];
+            currentBlock = &statements;
+            currentIndex = index;
+            currentTrailing = trailing;
+            // Function definitions are set apart by blank lines.
+            bool function = (s.kind == SK::LOCAL || s.kind == SK::ASSIGN) && s.lhs.size() == 1 && s.rhs.size() == 1 &&
+                s.rhs[0]->kind == EK::FUNCTION;
             if (!first && (function || previousFunction)) out << '\n';
             // `a = b` followed by `(f)()` would parse as `a = b(f)()`. A block's
             // first statement needs no separator (and `;` alone isn't one).
@@ -744,6 +884,7 @@ struct Printer
             {
                 auto scope = openScope();
                 out << "repeat\n";
+                pendingTrailing = s.condition;
                 body(s.body, depth);
                 out << "until ";
                 expression(s.condition, depth);

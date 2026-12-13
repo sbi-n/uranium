@@ -167,6 +167,12 @@ Output uses current Luau syntax where the bytecode determines it:
 - `@native` on functions and the `--!native` hot comment.
 - `const` and `const function` for initialized bindings with a single write across the chunk,
   including writes inside closures. Updating a table field keeps its binding eligible for `const`.
+- Function statements (`function M.update()`, `function M:update()` when the first parameter is
+  named `self`, `function onEvent()` for globals). With debug info (debug level 1 or 2), every
+  function keeps the name the bytecode gives it, as `debug.info`, tracebacks and error messages
+  report it: a named function is never inlined into a call argument, an anonymous one is never
+  given a name, and where no other syntax fits, `({name = function() end}).name` keeps the name.
+- `x = nil` where the program released a variable's value, so weak tables see the same values.
 - Experimental class bytecode (Luau 0.749, version 100) reconstructs class declarations,
   public and private members, constructors, and `open class` / `extends`. Private slots receive
   consistent generated names. Running this output requires a Luau runtime with classes enabled.

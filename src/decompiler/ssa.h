@@ -23,6 +23,7 @@ struct SSAInstruction
 {
     std::vector<SSARegisterValue> uses;
     std::vector<SSARegisterValue> definitions;
+    std::vector<SSARegisterValue> replaced; // For each definition, the value the register held before.
     std::optional<SSAValueId> packUse;
     std::optional<SSAValueId> packDefinition;
 };

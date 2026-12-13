@@ -6,6 +6,7 @@
 #include "ast.h"
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -69,6 +70,25 @@ bool identifier(std::string_view name);
 // access outer private slots.
 std::string privateName(ASTSymbolId owner, IRPrivateMember member);
 
+// ---- Function names ----
+//
+// Luau names a function only in `local function n`, a function statement
+// (`function a.b.n`, `function n` for a global) and a `{n = function}` field.
+// With debug info, the name is observable, so a function is printed in a form
+// that names it exactly as the bytecode does.
+
+// A local or global, or a `.name` chain over one: `a.b.c`.
+bool isNameChain(const ASTExpr& e);
+
+// The name a function statement assigning to `target` gives the function:
+// `target` is a global or a `.name` chain over a local or global. nullopt
+// when no function statement can assign to it.
+std::optional<std::string> functionStatementName(const ASTExpr& target);
+
+// Whether the FUNCTION expression `e`, printed in a form that names it `name`
+// (nullopt: an anonymous form), keeps its name from the bytecode.
+bool keepsFunctionName(const ASTContext& ast, const ASTExpr& e, const std::optional<std::string>& name);
+
 // Structural equality of expressions without functions or table constructors.
 bool equalExpr(const ASTExpr& a, const ASTExpr& b);
 
@@ -92,5 +112,6 @@ struct Usage
 {
     std::vector<unsigned> reads, writes;
 };
-Usage usage(const ASTContext& ast);
+// `releases`: count release statements (ASTStatement::release) as writes.
+Usage usage(const ASTContext& ast, bool releases = true);
 } // namespace ast_detail

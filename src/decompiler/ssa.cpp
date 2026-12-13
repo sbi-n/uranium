@@ -249,7 +249,11 @@ struct SSABuilder
             {
                 auto& insn = result.blocks[b].instructions[i];
                 for (auto r : access[b][i].reads) insn.uses.push_back({r, stacks[r].back()});
-                for (auto d : insn.definitions) push(d.reg, d.value);
+                for (auto d : insn.definitions)
+                {
+                    insn.replaced.push_back({d.reg, stacks[d.reg].back()});
+                    push(d.reg, d.value);
+                }
                 // A self-capture reads the closure just written by this instruction.
                 if (access[b][i].capturesDestination) insn.uses.push_back(insn.definitions.front());
             }

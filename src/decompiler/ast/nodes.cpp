@@ -86,6 +86,25 @@ std::string privateName(ASTSymbolId owner, IRPrivateMember member)
         std::to_string(member.offset + 1);
 }
 
+bool isNameChain(const ASTExpr& e)
+{
+    if (e->kind == EK::SYMBOL) return true;
+    if (e->kind == EK::GLOBAL) return identifier(e->name);
+    return e->kind == EK::INDEX && !e->name.empty() && isNameChain(e->children[0]);
+}
+
+std::optional<std::string> functionStatementName(const ASTExpr& target)
+{
+    if (target->kind == EK::GLOBAL && identifier(target->name)) return target->name;
+    if (target->kind == EK::INDEX && !target->name.empty() && isNameChain(target->children[0])) return target->name;
+    return std::nullopt;
+}
+
+bool keepsFunctionName(const ASTContext& ast, const ASTExpr& e, const std::optional<std::string>& name)
+{
+    return !ast.functionNames || e->function->debugname == name;
+}
+
 namespace
 {
 // Numbers compare by value and sign; all NaNs are equal.
@@ -171,7 +190,7 @@ void substitute(ASTStatement& s, ASTSymbolId id, const ASTExpr& value)
     substitute(s.condition, id, value);
 }
 
-Usage usage(const ASTContext& ast)
+Usage usage(const ASTContext& ast, bool releases)
 {
     Usage result{std::vector<unsigned>(ast.symbols.size()), std::vector<unsigned>(ast.symbols.size())};
     std::function<void(const ASTExpr&)> read;
@@ -190,6 +209,7 @@ Usage usage(const ASTContext& ast)
     block = [&](const ASTBlock& body) {
         for (const auto& s : body)
         {
+            if (s.release && !releases) continue;
             // A SETLIST's target is the table it stores into: a read.
             for (const auto& e : s.lhs)
                 if (e->kind == EK::SYMBOL && s.kind != SK::SETLIST) ++result.writes[e->symbol];

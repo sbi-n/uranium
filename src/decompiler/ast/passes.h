@@ -11,6 +11,10 @@ namespace ast_detail
 // changed; callers repeat until nothing does.
 bool simplify(ASTBlock& block, ASTContext& ast, const Usage& uses);
 
+// Removes the release statements (ASTStatement::release) of variables that
+// simplification folded away; `uses` must not count releases.
+void dropReleases(ASTBlock& block, const Usage& uses);
+
 // Rewrites a SETLIST that still has an open last value (`{x, f()}` whose
 // values needed statements) as `table.move(table.pack(...))`
 // (declarations.cpp).

@@ -71,6 +71,7 @@ std::shared_ptr<ASTFunction> Builder::stub(uint32_t proto, const std::string& er
     stub->proto = proto;
     stub->isVararg = ir.isVararg;
     stub->native = ir.native;
+    stub->debugname = ir.debugname;
     stub->recovery = ASTFunction::Recovery::STUB;
     stub->recoveryNote = error;
     for (size_t i = 0; i < ir.parameters.size(); ++i)
@@ -99,6 +100,7 @@ FunctionBuilder::FunctionBuilder(Builder& b, uint32_t proto, std::vector<ASTSymb
     function->proto = proto;
     function->isVararg = ir.isVararg;
     function->native = ir.native;
+    function->debugname = ir.debugname;
     upvalueCells.resize(upvalues.size());
     if (mode == Mode::REGISTERS) initializeRegisters();
     else initializeBindings();
@@ -164,6 +166,17 @@ void FunctionBuilder::initializeBindings()
     merged.assign(ssa.values.size(), false);
     for (const auto& block : ssa.blocks)
         for (const auto& phi : block.phis) merged[groups.root(phi.result)] = true;
+    useCounts.assign(ssa.values.size(), 0);
+    for (const auto& block : ssa.blocks)
+    {
+        for (const auto& phi : block.phis)
+            for (const auto& input : phi.inputs) ++useCounts[input.value];
+        for (const auto& insn : block.instructions)
+        {
+            for (auto u : insn.uses) ++useCounts[u.value];
+            if (insn.packUse) ++useCounts[*insn.packUse];
+        }
+    }
     for (const auto& parameter : ir.parameters)
     {
         auto id = binding(ssa.entryValues.at(parameter.reg.index));
@@ -261,6 +274,39 @@ void FunctionBuilder::captureGroups()
             }
         }
     }
+}
+
+// A nil load whose value is never read only clears its register. When that
+// ends a variable's value (`x = nil` in the source), the variable is released
+// in its place, so the old value becomes unreachable as it did originally.
+std::optional<ASTSymbolId> FunctionBuilder::releasedBinding(uint32_t b, uint32_t i)
+{
+    const auto& o = ir.blocks[b].instructions[i].operands;
+    if (mode != Mode::STRUCTURED) return std::nullopt;
+    // nil itself, or (`x, y = nil` goes through temporaries) a register holding a loaded nil.
+    bool nil = std::holds_alternative<IRConstantNil>(o[1]);
+    if (auto source = std::get_if<IRRegister>(&o[1]))
+    {
+        const auto& origin = ssa.values[use(b, i, source->index)];
+        if (origin.kind == SSAValue::Kind::INSTRUCTION)
+        {
+            const auto& load = ir.blocks[origin.block].instructions[origin.instruction];
+            nil = load.op == IROp::MOVE && std::holds_alternative<IRConstantNil>(load.operands[1]);
+        }
+    }
+    if (!nil) return std::nullopt;
+    const auto reg = registerIndex(o[0]);
+    const auto value = definition(b, i, reg);
+    const auto root = groups.root(value);
+    if (useCounts[value] || merged[root] || groupDefinitions[root] != 1) return std::nullopt;
+    for (auto r : ssa.blocks[b].instructions[i].replaced)
+    {
+        if (r.reg != reg) continue;
+        const auto kind = ssa.values[r.value].kind;
+        if (kind == SSAValue::Kind::UNDEFINED || kind == SSAValue::Kind::PACK) return std::nullopt;
+        return binding(r.value);
+    }
+    return std::nullopt;
 }
 
 ASTSymbolId FunctionBuilder::definitionBinding(SSAValueId value)
@@ -592,7 +638,15 @@ void FunctionBuilder::instruction(ASTBlock& out, uint32_t b, uint32_t i)
     auto get = [&](size_t n) { return operand(o.at(n), b, i); };
     switch (insn.op)
     {
-    case IROp::MOVE: assignDestination(out, b, i, get(1)); break;
+    case IROp::MOVE:
+        if (auto released = releasedBinding(b, i))
+        {
+            auto release = assign({symbol(*released)}, {literal()});
+            release.release = true;
+            out.push_back(std::move(release));
+        }
+        else assignDestination(out, b, i, get(1));
+        break;
     case IROp::ADD: case IROp::SUB: case IROp::MUL: case IROp::DIV: case IROp::IDIV: case IROp::MOD: case IROp::POW:
     case IROp::AND: case IROp::OR:
     {

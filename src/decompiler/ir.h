@@ -121,6 +121,7 @@ struct IRContext
 {
     std::vector<IRFunction> functions; // Function 0 is the entry point; refs are vector indices.
     bool nativeModule = false;         // Compiled with the --!native hot comment.
+    bool debugInfo = false;            // Compiled with debug level 1 or more: functions carry names and lines.
 };
 
 // Accepts compiler-produced Luau bytecode. Throws std::runtime_error on load/lift errors.

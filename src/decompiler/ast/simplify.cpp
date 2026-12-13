@@ -42,22 +42,23 @@ struct DirectUses
     {
         ASTExpr* slot;
         Context context;
-        unsigned depth; // Nesting depth of the slot.
+        unsigned depth;        // Nesting depth of the slot.
+        const ASTExpr* key;    // FIELD_VALUE: the field's key (null for a list field).
     };
     using Uses = std::unordered_map<ASTSymbolId, std::vector<Use>>;
     std::unordered_map<const ASTStatement*, Uses> statements;
 
-    static void collect(ASTExpr& e, Context context, Uses& uses, unsigned depth = 0)
+    static void collect(ASTExpr& e, Context context, Uses& uses, unsigned depth = 0, const ASTExpr* key = nullptr)
     {
         if (!e) return;
-        if (e->kind == EK::SYMBOL) uses[e->symbol].push_back({&e, context, depth});
+        if (e->kind == EK::SYMBOL) uses[e->symbol].push_back({&e, context, depth, key});
         bool call = isCall(e);
         for (size_t i = 0; i < e->children.size(); ++i)
             collect(e->children[i], call && i ? Context::ARGUMENT : Context::OTHER, uses, depth + 1);
         for (auto& field : e->fields)
         {
             collect(field.key, Context::OTHER, uses, depth + 1);
-            collect(field.value, Context::FIELD_VALUE, uses, depth + 1);
+            collect(field.value, Context::FIELD_VALUE, uses, depth + 1, &field.key);
         }
     }
 
@@ -172,35 +173,50 @@ bool canInline(const ASTStatement& s, ASTSymbolId id, const ASTExpr& value, cons
     return firstUse(s.condition, id, barrier, false, ast, uses);
 }
 
-// A use where a function value can stand: a call argument or a field value.
-bool functionValueUse(const ASTExpr& e, ASTSymbolId id)
+// The name a field gives a function stored in it: a `name = value` field.
+std::optional<std::string> fieldName(const ASTExpr& key)
 {
-    if (!e) return false;
-    if (isCall(e))
-        for (size_t i = 1; i < e->children.size(); ++i)
-            if (isSymbol(e->children[i], id)) return true;
-    for (const auto& child : e->children)
-        if (functionValueUse(child, id)) return true;
-    for (const auto& field : e->fields)
-    {
-        if (isSymbol(field.value, id)) return true;
-        if (functionValueUse(field.key, id) || functionValueUse(field.value, id)) return true;
-    }
-    return false;
+    auto text = literalValue<std::string>(key);
+    if (text && identifier(*text)) return *text;
+    return std::nullopt;
 }
 
-bool functionValueUse(const ASTStatement& s, ASTSymbolId id)
+// Whether a closure can be constructed at `use` instead of its definition:
+// as a call argument, a field value, or the value stored to a table field or
+// global. Construction runs no user code, and value captures are explicit
+// snapshots, so only its name and loop conditions, which would create a new
+// function on every iteration, constrain the move. A store or field can be
+// printed anonymously (`t.x = function`, `["x"] = function`) or, under the
+// function's own name, as `function t.x` or a `{x = function}` field; an
+// argument is always anonymous.
+bool canMoveFunction(const ASTStatement& s, const DirectUses::Use& use, const ASTExpr& value, const ASTContext& ast)
 {
-    // Moving a closure into a loop condition would create a new function on
-    // every iteration. Keep its original identity and capture lifetime.
     if (s.kind == SK::WHILE || s.kind == SK::REPEAT) return false;
-    if (s.kind == SK::ASSIGN && s.lhs.size() == 1 && s.lhs[0]->kind == EK::INDEX && s.rhs.size() == 1 && isSymbol(s.rhs[0], id))
-        return true;
-    for (const auto& e : s.lhs)
-        if (functionValueUse(e, id)) return true;
-    for (const auto& e : s.rhs)
-        if (functionValueUse(e, id)) return true;
-    return functionValueUse(s.condition, id);
+    std::optional<std::string> name;
+    if (use.context == DirectUses::Context::FIELD_VALUE) name = use.key ? fieldName(*use.key) : std::nullopt;
+    else if (use.context == DirectUses::Context::OTHER)
+    {
+        if (s.kind != SK::ASSIGN || s.lhs.size() != 1 || s.rhs.size() != 1 || use.slot != &s.rhs[0] ||
+            (s.lhs[0]->kind != EK::INDEX && s.lhs[0]->kind != EK::GLOBAL))
+            return false;
+        name = functionStatementName(s.lhs[0]);
+    }
+    return keepsFunctionName(ast, value, std::nullopt) || (name && keepsFunctionName(ast, value, name));
+}
+
+// Whether `slot` is the local a function statement's name chain starts from
+// (`x` in `function x.a.b()`), where only another name chain keeps the
+// statement form, and with it the function's name.
+bool functionStatementRoot(const ASTStatement& s, const ASTExpr* slot, const ASTContext& ast)
+{
+    if (s.kind != SK::ASSIGN || s.lhs.size() != 1 || s.rhs.size() != 1 || s.rhs[0]->kind != EK::FUNCTION ||
+        s.lhs[0]->kind != EK::INDEX)
+        return false;
+    auto name = functionStatementName(s.lhs[0]);
+    if (!name || !keepsFunctionName(ast, s.rhs[0], name) || keepsFunctionName(ast, s.rhs[0], std::nullopt)) return false;
+    const ASTExpr* root = &s.lhs[0]->children[0];
+    while ((*root)->kind == EK::INDEX) root = &(*root)->children[0];
+    return root == slot;
 }
 
 // Nested operands occupy registers until their parent evaluates, and Luau
@@ -233,23 +249,20 @@ bool inlineUse(ASTStatement& s, ASTSymbolId id, const ASTExpr& value, const ASTC
         if (found != index.end() && found->second.size() == 1)
         {
             auto use = found->second[0];
-            // functionValueUse, answered from where the only use sits.
-            bool functionValue = s.kind != SK::WHILE && s.kind != SK::REPEAT &&
-                (use.context != DirectUses::Context::OTHER ||
-                    (s.kind == SK::ASSIGN && s.lhs.size() == 1 && s.lhs[0]->kind == EK::INDEX && s.rhs.size() == 1 &&
-                        use.slot == &s.rhs[0]));
+            if (functionStatementRoot(s, use.slot, ast) && !isNameChain(value)) return false;
             if (use.depth + valueDepth <= inlineDepthLimit &&
-                (value->kind == EK::FUNCTION ? functionValue : canInline(s, id, value, ast, uses)))
+                (value->kind == EK::FUNCTION ? canMoveFunction(s, use, value, ast) : canInline(s, id, value, ast, uses)))
             {
                 *use.slot = value;
                 index.erase(found);
-                DirectUses::collect(*use.slot, use.context, index, use.depth);
+                DirectUses::collect(*use.slot, use.context, index, use.depth, use.key);
                 return true;
             }
         }
     }
-    else if (directUses(s, id) == 1 &&
-        (value->kind == EK::FUNCTION ? functionValueUse(s, id) : canInline(s, id, value, ast, uses)))
+    // Without the index (statements nested in `s`), only stable values move,
+    // and a function is not one.
+    else if (directUses(s, id) == 1 && value->kind != EK::FUNCTION && canInline(s, id, value, ast, uses))
     {
         substitute(s, id, value);
         return true;
@@ -300,7 +313,8 @@ bool references(const ASTStatement& s, ASTSymbolId id)
 
 // A constructor whose list values need control flow (`{a and b or c, f()}`)
 // leaves statements between the allocation and its SETLIST. Creating a table
-// is unobservable, so move it down to the SETLIST, which can then fold.
+// is unobservable, so move it down to the SETLIST, which can then fold, unless
+// a statement in between assigns a variable its fields read.
 bool sinkTables(ASTBlock& block, const ASTContext& ast)
 {
     bool changed = false;
@@ -314,6 +328,20 @@ bool sinkTables(ASTBlock& block, const ASTContext& ast)
         size_t j = i + 1;
         while (j < block.size() && !references(block[j], id)) ++j;
         if (j == i + 1 || j == block.size() || block[j].kind != SK::SETLIST || !isSymbol(block[j].lhs[0], id)) continue;
+        std::vector<ASTSymbolId> operands;
+        auto table = init.rhs[0];
+        eachExpr(table, [&](ASTExpr& e) {
+            if (e->kind == EK::SYMBOL) operands.push_back(e->symbol);
+        }, false);
+        bool overwritten = false;
+        for (size_t k = i + 1; k < j && !overwritten; ++k)
+            for (auto operand : operands)
+                if (writesSymbol(block[k], operand))
+                {
+                    overwritten = true;
+                    break;
+                }
+        if (overwritten) continue;
         std::rotate(block.begin() + i, block.begin() + i + 1, block.begin() + j);
         changed = true;
     }
@@ -420,6 +448,8 @@ bool appendStore(ASTExpression& table, const ASTStatement& s, ASTSymbolId id, Co
     {
         int64_t next = fields.listLength + 1;
         if (!s.rhs.empty() && s.rhs.back()->multret && s.firstIndex != next) return false;
+        for (const auto& value : s.rhs)
+            if (value->kind == EK::FUNCTION && !keepsFunctionName(fields.ast, value, std::nullopt)) return false;
         for (size_t k = 0; k < s.rhs.size(); ++k)
         {
             int64_t index = s.firstIndex + int64_t(k);
@@ -432,6 +462,8 @@ bool appendStore(ASTExpression& table, const ASTStatement& s, ASTSymbolId id, Co
         auto lhs = s.lhs[0];
         auto key = lhs->name.empty() ? lhs->children[1] : literal(lhs->name);
         if (fields.listSlot(key)) return false;
+        // `t.name = function` names the function only as a function statement.
+        if (s.rhs[0]->kind == EK::FUNCTION && !keepsFunctionName(fields.ast, s.rhs[0], fieldName(key))) return false;
         // DUPTABLE templates may contain placeholder values. Discard
         // overwritten constants without retaining duplicate record keys.
         if (ConstructorFields::literalKey(key) && fields.literalKeys.count(key->literal))
@@ -737,7 +769,7 @@ bool inlineTemporaries(ASTBlock& block, ASTContext& ast, const Usage& uses)
     {
         auto& s = block[i];
         changed |= mergeClassStore(block, i, removed, uses);
-        if (!isSymbolAssignment(s)) continue;
+        if (!isSymbolAssignment(s) || s.release) continue;
         auto id = s.lhs[0]->symbol;
         if (isSymbol(s.rhs[0], id))
         {
@@ -895,9 +927,34 @@ bool whileToRepeat(ASTStatement& s)
     return changed;
 }
 
+// A constant field that a later field with the same constant key overwrites
+// does nothing: a template's placeholder, once a store whose key was a
+// variable has folded into the constructor.
+bool dropOverwrittenFields(ASTExpression& table)
+{
+    auto overwritten = [&](size_t i) {
+        const auto& field = table.fields[i];
+        if (!field.key || field.key->kind != EK::LITERAL || field.value->kind != EK::LITERAL) return false;
+        for (size_t j = i + 1; j < table.fields.size(); ++j)
+            if (const auto& later = table.fields[j].key; later && later->kind == EK::LITERAL && later->literal == field.key->literal)
+                return true;
+        return false;
+    };
+    size_t i = 0;
+    auto before = table.fields.size();
+    std::erase_if(table.fields, [&](const ASTTableField&) { return overwritten(i++); });
+    return table.fields.size() != before;
+}
+
 bool tidyStatement(ASTStatement& s)
 {
     bool changed = simplifyCondition(s.condition);
+    auto tables = [&](ASTExpr& e) {
+        if (e->kind == EK::TABLE) changed |= dropOverwrittenFields(*e);
+    };
+    for (auto& e : s.lhs) eachExpr(e, tables, false);
+    for (auto& e : s.rhs) eachExpr(e, tables, false);
+    eachExpr(s.condition, tables, false);
     if (s.kind == SK::ASSIGN || s.kind == SK::LOCAL || s.kind == SK::RETURN || s.kind == SK::EXPRESSION)
         for (auto& e : s.rhs) changed |= simplifyValue(e);
     changed |= hoistLoopGuard(s);
@@ -934,6 +991,24 @@ bool foldReassignments(ASTBlock& block, const ASTContext& ast, const Usage& uses
     return changed;
 }
 } // namespace
+
+void dropReleases(ASTBlock& block, const Usage& uses)
+{
+    std::erase_if(block, [&](const ASTStatement& s) {
+        return s.release && !uses.reads[s.lhs[0]->symbol] && !uses.writes[s.lhs[0]->symbol];
+    });
+    for (auto& s : block)
+    {
+        dropReleases(s.body, uses);
+        dropReleases(s.alternative, uses);
+        auto nested = [&](ASTExpr& e) {
+            if (e->function) dropReleases(e->function->body, uses);
+        };
+        for (auto& e : s.lhs) eachExpr(e, nested, false);
+        for (auto& e : s.rhs) eachExpr(e, nested, false);
+        eachExpr(s.condition, nested, false);
+    }
+}
 
 bool simplify(ASTBlock& block, ASTContext& ast, const Usage& uses)
 {

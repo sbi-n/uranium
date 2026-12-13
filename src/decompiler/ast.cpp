@@ -22,8 +22,12 @@ ASTContext buildAST(const SSAContext& ssa, const ASTOptions& options)
     Builder builder{ssa, options};
     auto& ast = builder.ast;
     ast.nativeModule = ssa.cfg.ir.nativeModule;
+    ast.functionNames = ssa.cfg.ir.debugInfo;
     ast.entry = builder.build(0, {});
-    while (simplify(ast.entry->body, ast, usage(ast))) {}
+    // Release statements don't count as writes while simplifying: they must
+    // not keep a variable from being folded away (see dropReleases).
+    while (simplify(ast.entry->body, ast, usage(ast, false))) {}
+    dropReleases(ast.entry->body, usage(ast, false));
     lowerOpenLists(ast.entry->body, ast, ast.entry->id);
     declareFunction(*ast.entry, ast);
     return std::move(ast);
